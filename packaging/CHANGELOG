@@ -1,0 +1,7 @@
+# version | date | english | korean      (newest first; one line per version)
+1.6.0 | 2026-12-16 | mkbond 1.2: IPs for other interfaces (e.g. InfiniBand) in sequence, no-bond mode. New command: hsis-tools | mkbond 1.2: 다른 인터페이스(IB 등)에 연속 IP 부여, 본드 없이 IP만 설정. hsis-tools 명령 추가
+1.5.0 | 2026-12-16 | mkbond added. nvcheck: PCIe switch endpoint no longer listed as SAS HBA | mkbond 추가. nvcheck: PCIe 스위치 관리 장치를 SAS HBA로 표시하던 문제 수정
+1.4.0 | 2026-12-16 | nvcheck: RAID section (S/W RAID, VROC, H/W RAID), readable summary names | nvcheck: RAID 구성 구분(S/W RAID, VROC, H/W RAID), 요약값 이름 정리
+1.3.0 | 2026-12-16 | nvcheck: mounts and unmounted disks, detailed driver info | nvcheck: 마운트 현황과 미마운트 디스크, 드라이버 상세 표시
+1.2.1 | 2026-12-16 | The package registers this apt repository by itself when the server is online | 인터넷이 되는 서버에서는 deb 설치만으로 apt 레포 자동 등록
+1.2.0 | 2026-12-16 | First release: nvcheck | 첫 배포: nvcheck

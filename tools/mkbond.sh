@@ -26,7 +26,7 @@
 
 set -u
 
-VERSION="1.1"
+VERSION="1.2"
 NETPLAN_DIR="${NETPLAN_DIR:-/etc/netplan}"   # override only for testing
 OUT_NAME="00-installer-config.yaml"
 NM_KEYDIR="/etc/NetworkManager/system-connections"
@@ -36,6 +36,7 @@ CLOUD_DIR="/etc/cloud/cloud.cfg.d"
 CLOUD_CFG="$CLOUD_DIR/99-disable-network-config.cfg"
 LOG_FILE="/var/log/mkbond.log"
 OS_RELEASE="${OS_RELEASE:-/etc/os-release}"   # override only for testing
+SYS_NET="${SYS_NET:-/sys/class/net}"          # override only for testing
 
 # kernel bonding mode numbers 0..6 map to these names
 MODES=(balance-rr active-backup balance-xor broadcast 802.3ad balance-tlb balance-alb)
@@ -55,6 +56,8 @@ DO_CLOUD=0; CLOUD_CREATED=0; BOND_PREEXIST=0
 OS_ID=""; OS_LIKE=""; OS_VER=""; OS_MAJOR=""; OS_NAME="unknown"
 NM_NEW=0; NM_HAVE=0
 NM_DEL_UUIDS=(); NM_DEL_DESC=(); NM_DEL_FILES=(); NM_REUP_UUIDS=(); NM_KEPT_VLANS=(); NM_CREATED=()
+SKIP_BOND=0; EXTRA_RAW=""; EX_START=""; EX_MASK=""; EX_STEP=""; EX_MTU=""; EX_MTU_SET=0; EX_PREFIX=""
+EX_IF=(); EX_IP=()
 TEST_MODE=0
 [ "$NETPLAN_DIR" != "/etc/netplan" ] && TEST_MODE=1
 INTERACTIVE=0
@@ -80,7 +83,7 @@ record() {   # key events also go to the log file
 
 usage() {
   cat <<EOF
-mkbond.sh v$VERSION - network bonding setup
+mkbond v$VERSION - network bonding setup
   Ubuntu 22.04 / 24.04 / 26.04 (netplan), RHEL 8 / 9 / 10 (nmcli)
 
 Usage: sudo $0 [options]
@@ -105,6 +108,16 @@ Optional values ("none" = leave out)
   --hash POLICY      layer2 | layer2+3 | layer3+4 | encap2+3 | encap3+4
                      (802.3ad / balance-xor, default: layer3+4)
   --primary IFACE    primary member         (active-backup, default: first)
+
+Other interfaces with their own IP, e.g. InfiniBand ports (Ubuntu only)
+  --extra "A B"      interfaces: names, numbers, a range like 4-11, or "ib"
+                     (= all InfiniBand ports). Sorted by PCI slot.
+  --extra-ip ADDR    IP of the first one; the rest follow in order
+  --extra-step S     last  = last number +1, same subnet (default)
+                     third = third number +1, one subnet per interface
+  --extra-mask MASK  netmask for them (default: 24)
+  --extra-mtu N      MTU for them
+  --no-bond          do not create a bond, only set the IPs above
 
 Behaviour
   --dry-run          show the plan, change nothing
@@ -205,7 +218,7 @@ same_subnet() {   # same_subnet ip1 ip2 prefix
   (( ($(ip2int "$1") & mask) == ($(ip2int "$2") & mask) ))
 }
 
-is_ib() { [ "$(cat "/sys/class/net/$1/type" 2>/dev/null)" = "32" ]; }
+is_ib() { [ "$(cat "$SYS_NET/$1/type" 2>/dev/null)" = "32" ]; }
 
 on_ssh() {
   [ -n "${SSH_CONNECTION-}${SSH_TTY-}" ] && return 0
@@ -241,7 +254,7 @@ detect_os() {
 scan_ifaces() {
   local p
   PHYS=()
-  for p in /sys/class/net/*; do
+  for p in "$SYS_NET"/*; do
     [ -e "$p/device" ] || continue      # physical NICs only
     PHYS+=("${p##*/}")
   done
@@ -252,7 +265,7 @@ show_ifaces() {
   printf '  %-3s %-15s %-8s %-7s %-18s %-12s %-8s %s\n' \
     "No" "NAME" "STATE" "SPEED" "MAC" "DRIVER" "MASTER" "IPv4"
   for n in "${PHYS[@]}"; do
-    p="/sys/class/net/$n"
+    p="$SYS_NET/$n"
     state=$(cat "$p/operstate" 2>/dev/null || echo "?")
     speed=$(cat "$p/speed" 2>/dev/null || echo "")
     if [[ $speed =~ ^[0-9]+$ ]] && (( speed > 0 )); then
@@ -261,6 +274,7 @@ show_ifaces() {
       speed="-"
     fi
     mac=$(cat "$p/address" 2>/dev/null || echo "-")
+    (( ${#mac} > 17 )) && mac="..${mac: -15}"
     drv="-"
     [ -e "$p/device/driver" ] && drv=$(basename "$(readlink -f "$p/device/driver")")
     is_ib "$n" && drv="$drv(IB)"
@@ -284,7 +298,7 @@ parse_ifaces() {   # "a b" / "a,b" / "1 2" -> IFACES
     if ! [[ $tok =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
       err "Invalid interface name: $tok"; return 1
     fi
-    if [ "$FORCE" = 0 ] && [ ! -e "/sys/class/net/$tok" ]; then
+    if [ "$FORCE" = 0 ] && [ ! -e "$SYS_NET/$tok" ]; then
       err "Interface not found: $tok"; return 1
     fi
     if in_list "$tok" "${IFACES[@]}"; then
@@ -306,14 +320,187 @@ parse_mode() {
   return 1
 }
 
+pci_of() { local d; d=$(readlink -f "$SYS_NET/$1/device" 2>/dev/null); printf '%s' "${d##*/}"; }
+
+card_of() {   # short card name for the list, e.g. ConnectX-8
+  local a c=""
+  a=$(pci_of "$1")
+  if [ -n "$a" ] && command -v lspci >/dev/null 2>&1; then
+    c=$(lspci -s "$a" 2>/dev/null | sed -n 's/.*\[\([^]]*\)\]$/\1/p')
+  fi
+  if [ -z "$c" ] && [ -e "$SYS_NET/$1/device/driver" ]; then
+    c=$(basename "$(readlink -f "$SYS_NET/$1/device/driver")")
+  fi
+  printf '%s' "${c:--}"
+}
+
+parse_extra() {   # "4-11" / "ib" / names / numbers -> EX_IF, sorted by PCI slot
+  local toks tok lo hi k n sorted
+  local list=()
+  EX_IF=()
+  read -ra toks <<<"${1//,/ }"
+  for tok in "${toks[@]}"; do
+    if [ "$tok" = "ib" ]; then
+      for n in "${PHYS[@]}"; do
+        is_ib "$n" && ! in_list "$n" "${IFACES[@]}" && list+=("$n")
+      done
+    elif [[ $tok =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      lo=${BASH_REMATCH[1]}; hi=${BASH_REMATCH[2]}
+      if (( lo < 1 || hi > ${#PHYS[@]} || lo > hi )); then err "Invalid range: $tok"; return 1; fi
+      for (( k = lo; k <= hi; k++ )); do list+=("${PHYS[k-1]}"); done
+    elif [[ $tok =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= ${#PHYS[@]} )); then
+      list+=("${PHYS[tok-1]}")
+    else
+      list+=("$tok")
+    fi
+  done
+  for n in "${list[@]}"; do
+    [[ $n =~ ^[A-Za-z0-9_.:-]{1,15}$ ]] || { err "Invalid interface name: $n"; return 1; }
+    if [ "$FORCE" = 0 ] && [ ! -e "$SYS_NET/$n" ]; then err "Interface not found: $n"; return 1; fi
+    if in_list "$n" "${IFACES[@]}"; then err "$n is a bond member, it cannot get its own IP."; return 1; fi
+    in_list "$n" "${EX_IF[@]}" || EX_IF+=("$n")
+  done
+  (( ${#EX_IF[@]} >= 1 )) || { err "No interface given."; return 1; }
+  # default order: PCI slot order (the physical order), not the name order
+  sorted=$(for n in "${EX_IF[@]}"; do printf '%s %s\n' "$(pci_of "$n")" "$n"; done | LC_ALL=C sort | awk '{print $NF}' | paste -sd' ' -)
+  read -ra EX_IF <<<"$sorted"
+  return 0
+}
+
+show_extra_order() {
+  local k
+  printf '  %-3s %-15s %-14s %-13s %s\n' "No" "NAME" "CARD" "PCI" "STATE"
+  for k in "${!EX_IF[@]}"; do
+    printf '  %-3s %-15s %-14s %-13s %s\n' "$(( k + 1 ))" "${EX_IF[k]}" "$(card_of "${EX_IF[k]}")" \
+      "$(pci_of "${EX_IF[k]}")" "$(cat "$SYS_NET/${EX_IF[k]}/operstate" 2>/dev/null || echo "?")"
+  done
+}
+
+reorder_extra() {   # "3 1 2" -> new order; every entry must be named exactly once
+  local toks tok n=${#EX_IF[@]}
+  local new=()
+  read -ra toks <<<"${1//,/ }"
+  (( ${#toks[@]} == n )) || { err "Give all $n entries, each once (e.g. 2 1 3 ...)."; return 1; }
+  for tok in "${toks[@]}"; do
+    if [[ $tok =~ ^[0-9]+$ ]] && (( tok >= 1 && tok <= n )); then tok=${EX_IF[tok-1]}; fi
+    in_list "$tok" "${EX_IF[@]}" || { err "Not in the list: $tok"; return 1; }
+    if in_list "$tok" "${new[@]}"; then err "Given twice: $tok"; return 1; fi
+    new+=("$tok")
+  done
+  EX_IF=("${new[@]}")
+  return 0
+}
+
+fill_extra_ips() {   # EX_START + EX_STEP -> EX_IP
+  local a b c d k v
+  EX_IP=()
+  IFS=. read -r a b c d <<<"$EX_START"
+  for k in "${!EX_IF[@]}"; do
+    if [ "$EX_STEP" = "third" ]; then
+      v=$(( 10#$c + k ))
+      (( v <= 255 )) || { err "The third number would go above 255 at ${EX_IF[k]}."; return 1; }
+      EX_IP+=("$(( 10#$a )).$(( 10#$b )).$v.$(( 10#$d ))")
+    else
+      v=$(( 10#$d + k ))
+      (( v <= 254 )) || { err "The last number would go above 254 at ${EX_IF[k]}."; return 1; }
+      EX_IP+=("$(( 10#$a )).$(( 10#$b )).$(( 10#$c )).$v")
+    fi
+  done
+  return 0
+}
+
+extras_input() {   # optional: other interfaces that get their own IP
+  local ans k one dup
+  if [ -z "$EXTRA_RAW" ]; then
+    [ "$ASSUME_YES" = 1 ] && return 0
+    echo
+    confirm "Set IP addresses on other interfaces too (e.g. InfiniBand ports)?" n || return 0
+  fi
+  while :; do
+    [ -z "$EXTRA_RAW" ] && ask EXTRA_RAW "Interfaces (No or names; range like 4-11; 'ib' = all InfiniBand ports)"
+    if [ -n "$EXTRA_RAW" ] && parse_extra "$EXTRA_RAW"; then break; fi
+    retry; EXTRA_RAW=""
+  done
+  info "Order for the IP addresses (sorted by PCI slot):"
+  show_extra_order
+  while [ "$ASSUME_YES" = 0 ]; do
+    ask ans "Use this order? Enter = yes, or type a new order (e.g. 2 1 3 ...)"
+    [ -z "$ans" ] && break
+    if reorder_extra "$ans"; then show_extra_order; else retry; fi
+  done
+  while :; do
+    if [ -z "$EX_STEP" ]; then
+      if [ "$ASSUME_YES" = 1 ]; then
+        EX_STEP="last"
+      else
+        info "How to give the IPs:"
+        info "  1) last number +1, same subnet         10.10.1.11, 10.10.1.12, 10.10.1.13 ..."
+        info "  2) third number +1, one subnet each    10.10.1.11, 10.10.2.11, 10.10.3.11 ..."
+        info "  3) type every IP yourself"
+        ask EX_STEP "Choice" "1"
+      fi
+    fi
+    case "$EX_STEP" in
+      1|last)   EX_STEP="last"; break ;;
+      2|third)  EX_STEP="third"; break ;;
+      3|manual) EX_STEP="manual"; break ;;
+    esac
+    err "Choose 1, 2 or 3."; retry; EX_STEP=""
+  done
+  if [ "$EX_STEP" = "manual" ]; then
+    [ "$ASSUME_YES" = 1 ] && die "--extra-step manual cannot be used with --yes."
+    EX_IP=()
+    for k in "${!EX_IF[@]}"; do
+      while :; do
+        ask one "IP for ${EX_IF[k]}"
+        one=${one%%/*}
+        valid_ip4 "$one" && break
+        err "Invalid IPv4 address: $one"; retry
+      done
+      EX_IP+=("$one")
+    done
+  else
+    while :; do
+      [ -z "$EX_START" ] && ask EX_START "First IP (goes to ${EX_IF[0]})"
+      if [[ $EX_START == */* ]]; then
+        [ -z "$EX_MASK" ] && EX_MASK=${EX_START#*/}
+        EX_START=${EX_START%%/*}
+      fi
+      if ! valid_ip4 "$EX_START"; then err "Invalid IPv4 address: $EX_START"
+      elif fill_extra_ips; then break; fi
+      retry; EX_START=""
+    done
+  fi
+  while :; do
+    if [ -z "$EX_MASK" ]; then
+      if [ "$ASSUME_YES" = 1 ]; then EX_MASK="24"; else ask EX_MASK "Netmask for these interfaces" "24"; fi
+    fi
+    if EX_PREFIX=$(mask2prefix "$EX_MASK"); then break; fi
+    err "Invalid netmask: $EX_MASK"; retry; EX_MASK=""
+  done
+  while :; do
+    if [ "$EX_MTU_SET" = 0 ]; then
+      [ "$ASSUME_YES" = 1 ] || ask EX_MTU "MTU for these interfaces (Enter = default)"
+      EX_MTU_SET=1
+    fi
+    [ -z "$EX_MTU" ] && break
+    if [[ $EX_MTU =~ ^[0-9]+$ ]] && (( EX_MTU >= 68 && EX_MTU <= 65535 )); then break; fi
+    err "Invalid MTU: $EX_MTU"; retry; EX_MTU=""; EX_MTU_SET=0
+  done
+  dup=$(printf '%s\n' "${EX_IP[@]}" ${IP:+"$IP"} | sort | uniq -d | head -1)
+  [ -z "$dup" ] || die "IP address used twice: $dup"
+  return 0
+}
+
 other_ip_ifaces() {   # interfaces that have an IP now but are not in the new config
   local n addr
   while read -r n addr; do
     [ "$n" = "lo" ] && continue
     in_list "$n" "${IFACES[@]}" && continue
+    in_list "$n" "${EX_IF[@]}" && continue
     [ "$n" = "$BOND" ] && continue
     [ -n "$VLAN" ] && [ "$n" = "$BOND.$VLAN" ] && continue
-    if [ -e "/sys/class/net/$n/device" ] || [ -d "/sys/class/net/$n/bonding" ] \
+    if [ -e "$SYS_NET/$n/device" ] || [ -d "$SYS_NET/$n/bonding" ] \
        || [ -e "/proc/net/vlan/$n" ]; then
       echo "$n ($addr)"
     fi
@@ -321,15 +508,19 @@ other_ip_ifaces() {   # interfaces that have an IP now but are not in the new co
 }
 
 show_status() {
+  local k
   hr
-  ip -br addr show dev "$BOND" 2>/dev/null
-  [ -n "$VLAN" ] && ip -br addr show dev "$BOND.$VLAN" 2>/dev/null
-  if [ -r "/proc/net/bonding/$BOND" ]; then
-    grep -E '^(Bonding Mode|MII Status|Currently Active Slave|Slave Interface|Speed|Aggregator ID|.*Partner Mac Address)' \
-      "/proc/net/bonding/$BOND" | sed 's/^/  /'
-  else
-    warn "/proc/net/bonding/$BOND not found (bond not created?)"
+  if [ "$SKIP_BOND" = 0 ]; then
+    ip -br addr show dev "$BOND" 2>/dev/null
+    [ -n "$VLAN" ] && ip -br addr show dev "$BOND.$VLAN" 2>/dev/null
+    if [ -r "/proc/net/bonding/$BOND" ]; then
+      grep -E '^(Bonding Mode|MII Status|Currently Active Slave|Slave Interface|Speed|Aggregator ID|.*Partner Mac Address)' \
+        "/proc/net/bonding/$BOND" | sed 's/^/  /'
+    else
+      warn "/proc/net/bonding/$BOND not found (bond not created?)"
+    fi
   fi
+  for k in "${!EX_IF[@]}"; do ip -br addr show dev "${EX_IF[k]}" 2>/dev/null; done
   if [ -n "$GW" ]; then
     if ping -c 3 -W 1 -q "$GW" >/dev/null 2>&1; then
       ok "Gateway $GW answers ping."
@@ -385,7 +576,7 @@ emit_l3() {   # emit_l3 "<indent>"
 }
 
 build_yaml() {
-  local i joined
+  local i k joined
   echo "# Generated by mkbond.sh v$VERSION on $(date '+%F %T')"
   echo "network:"
   echo "  version: 2"
@@ -397,6 +588,14 @@ build_yaml() {
     echo "      dhcp6: false"
     [ -n "$MTU" ] && echo "      mtu: $MTU"
   done
+  for k in "${!EX_IF[@]}"; do
+    echo "    ${EX_IF[k]}:"
+    echo "      dhcp4: false"
+    echo "      dhcp6: false"
+    [ -n "$EX_MTU" ] && echo "      mtu: $EX_MTU"
+    echo "      addresses: [${EX_IP[k]}/$EX_PREFIX]"
+  done
+  [ "$SKIP_BOND" = 1 ] && return 0
   joined=$(printf '%s, ' "${IFACES[@]}")
   echo "  bonds:"
   echo "    $BOND:"
@@ -435,7 +634,7 @@ build_yaml() {
 }
 
 np_plan() {
-  local f others line
+  local f others line k
   YAML=$(build_yaml)
   BAK_DIR="$NETPLAN_DIR/bak/$TS"
   OUT_FILE="$NETPLAN_DIR/$OUT_NAME"
@@ -450,6 +649,12 @@ np_plan() {
     info "Backup : no existing *.yaml in $NETPLAN_DIR"
   fi
   info "Write  : $OUT_FILE (mode 600)"
+  if (( ${#EX_IF[@]} > 0 )); then
+    info "Other  : ${#EX_IF[@]} interface(s) get their own IP (no gateway on these)"
+    for k in "${!EX_IF[@]}"; do
+      info "$(printf '           - %-15s %s/%s' "${EX_IF[k]}" "${EX_IP[k]}" "$EX_PREFIX")"
+    done
+  fi
   [ "$DO_CLOUD" = 1 ] && info "Write  : $CLOUD_CFG (stops cloud-init from re-creating its netplan file)"
   hr
   printf '%s\n' "$YAML"
@@ -480,7 +685,7 @@ np_rollback() {
   warn "Rolling back to the previous configuration..."
   record "rollback started"
   np_restore_files
-  if [ "$BOND_PREEXIST" = 0 ] && [ -e "/sys/class/net/$BOND" ]; then
+  if [ "$SKIP_BOND" = 0 ] && [ "$BOND_PREEXIST" = 0 ] && [ -e "$SYS_NET/$BOND" ]; then
     ip link delete "$BOND" 2>/dev/null
   fi
   if netplan apply; then
@@ -522,7 +727,7 @@ np_execute() {
   fi
   chmod 600 "$OUT_FILE"
   ok "Wrote $OUT_FILE"
-  record "wrote $OUT_FILE (bond=$BOND mode=$MODE ifaces=${IFACES[*]} ip=$IP/$PREFIX gw=${GW:-none} vlan=${VLAN:-none})"
+  record "wrote $OUT_FILE (bond=$BOND mode=$MODE ifaces=${IFACES[*]} ip=$IP/$PREFIX gw=${GW:-none} vlan=${VLAN:-none} other=${#EX_IF[@]})"
   write_cloud_cfg
 
   if [ "$TEST_MODE" = 1 ]; then
@@ -562,7 +767,7 @@ np_execute() {
   record "netplan apply started"
   for i in "${IFACES[@]}"; do
     # a member must not keep its old address next to the bond
-    if [ -e "/sys/class/net/$i" ] && [ -n "$(ip -4 -o addr show dev "$i" 2>/dev/null)" ]; then
+    if [ -e "$SYS_NET/$i" ] && [ -n "$(ip -4 -o addr show dev "$i" 2>/dev/null)" ]; then
       ip -4 addr flush dev "$i" 2>/dev/null
     fi
   done
@@ -575,7 +780,8 @@ np_execute() {
   [ -n "$apply_out" ] && printf '%s\n' "$apply_out" | sed 's/^/    /'
 
   for _ in 1 2 3 4 5 6 7 8 9 10; do     # wait for the bond to appear
-    [ -e "/sys/class/net/$BOND" ] && break
+    [ "$SKIP_BOND" = 1 ] && break
+    [ -e "$SYS_NET/$BOND" ] && break
     sleep 1
   done
   sleep 5                               # LACP negotiation
@@ -585,7 +791,7 @@ np_execute() {
     np_rollback
     exit 1
   fi
-  info "Check : cat /proc/net/bonding/$BOND"
+  [ "$SKIP_BOND" = 0 ] && info "Check : cat /proc/net/bonding/$BOND"
   (( ${#OLD_FILES[@]} > 0 )) && info "Backup: $BAK_DIR/"
   np_restore_hint
 }
@@ -810,7 +1016,7 @@ nm_rollback() {
   for (( k = ${#NM_CREATED[@]} - 1; k >= 0; k-- )); do
     nmcli connection delete id "${NM_CREATED[k]}" >/dev/null 2>&1
   done
-  if [ "$BOND_PREEXIST" = 0 ] && [ -e "/sys/class/net/$BOND" ]; then
+  if [ "$BOND_PREEXIST" = 0 ] && [ -e "$SYS_NET/$BOND" ]; then
     ip link delete "$BOND" 2>/dev/null
   fi
   if [ -d "$BAK_DIR/system-connections" ]; then
@@ -948,6 +1154,12 @@ while [ $# -gt 0 ]; do
     --backend)   need_arg "$@"; BACKEND=$2; shift 2 ;;
     --out)       need_arg "$@"; OUT_NAME=$2; shift 2 ;;
     --rollback-timeout) need_arg "$@"; RB_TIMEOUT=$2; shift 2 ;;
+    --extra)       need_arg "$@"; EXTRA_RAW=$2; shift 2 ;;
+    --extra-ip)    need_arg "$@"; EX_START=$2; shift 2 ;;
+    --extra-mask)  need_arg "$@"; EX_MASK=$2; shift 2 ;;
+    --extra-step)  need_arg "$@"; EX_STEP=$2; shift 2 ;;
+    --extra-mtu)   need_arg "$@"; EX_MTU=$2; EX_MTU_SET=1; shift 2 ;;
+    --no-bond)     SKIP_BOND=1; shift ;;
     --dry-run)   DRY_RUN=1; shift ;;
     --no-apply)  NO_APPLY=1; shift ;;
     --yes|-y)    ASSUME_YES=1; shift ;;
@@ -989,6 +1201,9 @@ if [ -z "$BACKEND" ]; then
   esac
 fi
 
+if [ "$BACKEND" = "nm" ] && { [ "$SKIP_BOND" = 1 ] || [ -n "$EXTRA_RAW" ]; }; then
+  die "--extra / --no-bond are only available on Ubuntu (netplan) for now."
+fi
 command -v ip >/dev/null 2>&1 || die "'ip' command not found."
 if [ "$BACKEND" = "netplan" ]; then
   if [ "$DRY_RUN" = 0 ] && [ "$TEST_MODE" = 0 ]; then
@@ -1034,17 +1249,22 @@ info "Physical interfaces:"
 if (( ${#PHYS[@]} > 0 )); then show_ifaces; else info "  (none found)"; fi
 hr
 
-# bond name
-[ -z "$BOND" ] && { if [ "$ASSUME_YES" = 1 ]; then BOND="bond0"; else ask BOND "Bond name" "bond0"; fi; }
-[[ $BOND =~ ^[A-Za-z][A-Za-z0-9_-]{0,14}$ ]] || die "Invalid bond name: $BOND"
-[ -e "/sys/class/net/$BOND" ] && BOND_PREEXIST=1
-
-# member interfaces
-while :; do
-  [ -z "$IFACES_RAW" ] && ask IFACES_RAW "Member interfaces (names or No, space separated)"
+# member interfaces ("none" = no bond, only IPs on other interfaces)
+while [ "$SKIP_BOND" = 0 ]; do
+  [ -z "$IFACES_RAW" ] && ask IFACES_RAW "Bond member interfaces (names or No, space separated; 'none' = no bond)"
+  if [ "$IFACES_RAW" = "none" ]; then
+    [ "$BACKEND" = "netplan" ] || die "'none' (no bond) is only available on Ubuntu (netplan) for now."
+    SKIP_BOND=1; break
+  fi
   if [ -n "$IFACES_RAW" ] && parse_ifaces "$IFACES_RAW"; then break; fi
   retry; IFACES_RAW=""
 done
+
+if [ "$SKIP_BOND" = 0 ]; then
+# bond name
+[ -z "$BOND" ] && { if [ "$ASSUME_YES" = 1 ]; then BOND="bond0"; else ask BOND "Bond name" "bond0"; fi; }
+[[ $BOND =~ ^[A-Za-z][A-Za-z0-9_-]{0,14}$ ]] || die "Invalid bond name: $BOND"
+[ -e "$SYS_NET/$BOND" ] && BOND_PREEXIST=1
 
 # mode
 while :; do
@@ -1156,6 +1376,15 @@ while :; do
   if [[ $VLAN =~ ^[0-9]+$ ]] && (( VLAN >= 1 && VLAN <= 4094 )); then break; fi
   err "Invalid VLAN ID: $VLAN"; retry; VLAN=""; VLAN_SET=0
 done
+else
+  BOND=""
+fi   # SKIP_BOND
+
+# other interfaces with their own IP (optional, Ubuntu only)
+[ "$BACKEND" = "netplan" ] && extras_input
+if [ "$SKIP_BOND" = 1 ] && (( ${#EX_IF[@]} == 0 )); then
+  die "Nothing to configure: no bond and no other interface."
+fi
 
 # ------------------------------------------------------------------- plan --
 TS=$(date '+%Y%m%d_%H%M%S')
@@ -1171,14 +1400,14 @@ if [ "$BACKEND" = "netplan" ]; then np_plan; else nm_plan; fi
 # warnings that apply to both backends
 (( ${#IFACES[@]} == 1 )) && warn "Only one member interface: no redundancy."
 for i in "${IFACES[@]}"; do
-  if [ -e "/sys/class/net/$i/master" ]; then
-    m=$(basename "$(readlink -f "/sys/class/net/$i/master")")
+  if [ -e "$SYS_NET/$i/master" ]; then
+    m=$(basename "$(readlink -f "$SYS_NET/$i/master")")
     [ "$m" != "$BOND" ] && warn "$i is currently a member of $m."
   fi
 done
 speeds=()
 for i in "${IFACES[@]}"; do
-  s=$(cat "/sys/class/net/$i/speed" 2>/dev/null || echo "")
+  s=$(cat "$SYS_NET/$i/speed" 2>/dev/null || echo "")
   [[ $s =~ ^[0-9]+$ ]] && (( s > 0 )) && speeds+=("$s")
 done
 if (( ${#speeds[@]} > 0 )) && [ "$(printf '%s\n' "${speeds[@]}" | sort -u | grep -c .)" -gt 1 ]; then
@@ -1186,7 +1415,11 @@ if (( ${#speeds[@]} > 0 )) && [ "$(printf '%s\n' "${speeds[@]}" | sort -u | grep
 fi
 [ "$BOND_PREEXIST" = 1 ] && warn "$BOND already exists. A changed bond mode may need a reboot to take effect."
 [ "$MODE" = "802.3ad" ] && info "Note: 802.3ad needs a matching LACP port-channel on the switch."
-if (( PREFIX < 31 )); then
+if [ "$EX_STEP" = "last" ] && (( ${#EX_IF[@]} > 1 )); then
+  info "Note: several interfaces share one subnet. Replies may leave through another port (ARP flux);"
+  info "      use one subnet per port, or set arp_ignore/arp_announce, if that matters here."
+fi
+if [ "$SKIP_BOND" = 0 ] && (( PREFIX < 31 )); then
   hostmask=$(( 0xFFFFFFFF >> PREFIX ))
   hostbits=$(( $(ip2int "$IP") & hostmask ))
   (( hostbits == 0 )) && warn "$IP is the network address of /$PREFIX."

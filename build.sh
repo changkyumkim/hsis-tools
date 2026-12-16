@@ -25,16 +25,27 @@ fi
 D=build/${PKG}_${VER}_all
 install -Dm755 tools/nvcheck.sh       "$D/usr/bin/nvcheck"
 install -Dm755 tools/mkbond.sh        "$D/usr/bin/mkbond"
+install -Dm755 tools/hsis-tools.sh    "$D/usr/bin/hsis-tools"
+# tool list (with versions read from the scripts) and change log, shown by the hsis-tools command
+mkdir -p "$D/usr/share/$PKG"
+echo "$VER" > "$D/usr/share/$PKG/VERSION"
+NVV=$(sed -n 's/^TOOLVER=//p' tools/nvcheck.sh | head -1)
+MBV=$(sed -n 's/^VERSION="\(.*\)"/\1/p' tools/mkbond.sh | head -1)
+grep -v '^#' packaging/TOOLS | grep . | awk -F' *[|] *' -v nv="$NVV" -v mb="$MBV" \
+  '{v = ($1 == "nvcheck") ? nv : ($1 == "mkbond") ? mb : "-"; printf "%s | %s | %s | %s | %s\n", $1, v, $2, $3, $4}' > "$D/usr/share/$PKG/TOOLS"
+grep -v '^#' packaging/CHANGELOG | grep . > "$D/usr/share/$PKG/CHANGELOG"
+head -1 "$D/usr/share/$PKG/CHANGELOG" | grep -q "^$VER " || { echo "ERROR: packaging/CHANGELOG has no entry for version $VER at the top"; exit 1; }
 install -Dm644 packaging/nvcheck.1    "$D/usr/share/man/man1/nvcheck.1"
 gzip -9n "$D/usr/share/man/man1/nvcheck.1"
 install -Dm644 README.md              "$D/usr/share/doc/$PKG/README.md"
 mkdir -p "$D/DEBIAN"
 if [ -n "$KEY" ]; then
   # the package registers this apt repository by itself on first install (only when the server can reach it)
-  mkdir -p "$D/usr/share/keyrings" "$D/usr/share/$PKG"
+  mkdir -p "$D/usr/share/keyrings"
   gpg --export "$KEY" > "$D/usr/share/keyrings/$PKG.gpg"
   echo "deb [signed-by=/usr/share/keyrings/$PKG.gpg] $REPO_URL $SUITE $COMP" > "$D/usr/share/$PKG/$PKG.list"
-  cat > "$D/DEBIAN/postinst" <<'PI'
+fi
+cat > "$D/DEBIAN/postinst" <<'PI'
 #!/bin/bash
 set -e
 PKG=hsis-tools
@@ -52,16 +63,20 @@ if [ "$1" = configure ] && [ -z "$2" ] && [ -f "$TPL" ] && [ ! -e "$LIST" ]; the
     echo "$PKG: to register it later: sudo cp $TPL $LIST"
   fi
 fi
+if [ "$1" = configure ] && [ -r /usr/share/$PKG/CHANGELOG ]; then
+  echo "$PKG $(cat /usr/share/$PKG/VERSION) installed. Recent changes:"
+  head -3 /usr/share/$PKG/CHANGELOG | awk -F' *[|] *' '{printf "  %-6s %s\n", $1, $3}'
+  echo "$PKG: list of tools and all changes -> run: hsis-tools"
+fi
 exit 0
 PI
-  cat > "$D/DEBIAN/postrm" <<'PR'
+cat > "$D/DEBIAN/postrm" <<'PR'
 #!/bin/sh
 set -e
 case "$1" in remove|purge) rm -f /etc/apt/sources.list.d/hsis-tools.list ;; esac
 exit 0
 PR
-  chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
-fi
+chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
 cat > "$D/DEBIAN/control" <<CTL
 Package: $PKG
 Version: $VER
@@ -78,6 +93,8 @@ Description: HSIS tools for Supermicro GPU server engineers
  .
  mkbond - interactive network bonding setup (netplan on Ubuntu, nmcli on
  RHEL) with backup, dry-run and automatic rollback.
+ .
+ hsis-tools - lists the tools in this package and the recent changes.
 CTL
 POOL=public/pool/$COMP/h/$PKG; mkdir -p "$POOL"
 dpkg-deb --root-owner-group --build "$D" "$POOL/${PKG}_${VER}_all.deb" >/dev/null
@@ -124,14 +141,19 @@ apt-get update -o Dir::Etc::sourcelist=sources.list.d/hsis-tools.list -o Dir::Et
 apt-get install -y $PKG
 echo "done. try: sudo nvcheck    (help: nvcheck -h)"
 INS
+TOOLS_HTML=$(awk -F' *[|] *' '{printf "<li><b>%s</b> %s : %s<br><code>%s</code></li>\n", $1, $2, $5, $3}' "../$D/usr/share/$PKG/TOOLS")
+CHANGES_HTML=$(awk -F' *[|] *' '{printf "<li><b>%s</b> (%s) %s</li>\n", $1, $2, $4}' "../$D/usr/share/$PKG/CHANGELOG")
 cat > index.html <<HTML
 <!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>HSIS Tools</title>
 <style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.6}
 pre{background:#f3f4f6;padding:.8rem;border-radius:6px;overflow-x:auto}h2{margin-top:2rem}</style>
 <h1>HSIS Tools $VER</h1>
-<p>Supermicro GPU 서버 엔지니어용 도구 모음입니다.</p>
-<ul><li><b>nvcheck</b> : GPU 서버 점검 (읽기 전용)</li><li><b>mkbond</b> : 네트워크 본딩 설정 (질문에 답하는 방식, 백업과 자동 원복 포함)</li></ul>
+<p>Supermicro GPU 서버 엔지니어용 도구 모음입니다. 설치 후 <code>hsis-tools</code> 를 치면 같은 목록과 변경 내역을 볼 수 있습니다.</p>
+<h2>들어 있는 도구</h2>
+<ul>
+$TOOLS_HTML
+</ul>
 <h2>설치 (Ubuntu)</h2>
 <p>deb 파일 하나만 설치하면 됩니다. 인터넷이 되는 서버에서는 설치할 때 이 레포가 자동으로 등록됩니다.</p>
 <pre>wget $REPO_URL/${PKG}_latest_all.deb
@@ -143,11 +165,16 @@ sudo apt install ./${PKG}_latest_all.deb</pre>
 <h2>한 줄 설치 (curl)</h2>
 <pre>curl -fsSL $REPO_URL/install.sh | sudo sh</pre>
 <h2>사용</h2>
-<pre>sudo nvcheck            # 점검
+<pre>hsis-tools              # 들어 있는 도구와 최근 변경
+sudo nvcheck            # 점검
 nvcheck -h              # 옵션 안내
 sudo mkbond --dry-run   # 본딩: 계획만 보기(아무것도 안 바꿈)
 sudo mkbond             # 본딩: 질문에 답하면서 설정
 mkbond --help           # 본딩 옵션 안내</pre>
+<h2>변경 내역</h2>
+<ul>
+$CHANGES_HTML
+</ul>
 </html>
 HTML
 echo "built: public/ ($(find . -type f | wc -l) files), package ${PKG}_${VER}_all.deb, url $REPO_URL"

@@ -6,7 +6,7 @@
 #   Report file nvcheck-<host>-<date>.txt is saved in Korean (use -e for English).
 set -u
 export LC_ALL=C
-TOOLVER=1.4.1
+TOOLVER=1.5.0
 R=${NVCHECK_ROOT:-}            # test-only path prefix (normally empty)
 SAVE=1; LK=1; FORCE_EN=0
 case "${TERM:-dumb}" in linux|vt100|vt102|vt220|dumb) LK=0 ;; esac   # consoles that cannot draw Korean
@@ -47,7 +47,7 @@ U
 if [ $HELP != 0 ]; then usage; [ $HELP = 2 ] && exit 1; exit 0; fi
 ROOT=0; [ "$(id -u)" = 0 ] && ROOT=1
 KO=$(mktemp); EN=$(mktemp); PKF=$(mktemp); TMPF=$(mktemp); trap 'rm -f "$KO" "$EN" "$PKF" "$TMPF"' EXIT
-FK=(); FE=(); WK=(); WE=(); CLK=(); CLE=(); KV=()
+FK=(); FE=(); WK=(); WE=(); CLK=(); CLE=(); KV=(); FXK=(); FXE=()
 CURK=""; CURE=""; SST=O; SSK=""; SSE=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -64,6 +64,7 @@ info() { out "  [정보] $1" "  [INFO] ${2:-$1}"; }
 wrn()  { out "  [주의] $1" "  [WARN] ${2:-$1}"; WK+=("$CURK: $1"); WE+=("$CURE: ${2:-$1}"); [ "$SST" = X ] || SST='!'; }
 bad()  { out "  [문제] $1" "  [FAIL] ${2:-$1}"; FK+=("$CURK: $1"); FE+=("$CURE: ${2:-$1}"); SST=X; }
 raw()  { sed 's/^/         /' | tee -a "$KO" >>"$EN"; }
+fx()   { FXK+=("$1"); FXE+=("${2:-$1}"); }      # items that "nvfix" can fix
 kv()   { local v=$2; v=${v%"${v##*[![:space:]]}"}; KV+=("$(printf '%-21s = %s' "$1" "${v:--}")"); }
 svc()  { local a e; a=$(systemctl is-active "$1" 2>/dev/null); e=$(systemctl is-enabled "$1" 2>/dev/null)
          echo "${a:-unknown}/${e:-none}"; }
@@ -328,8 +329,10 @@ chk_hgx() {
     done
     s=$(svc nvidia-fabricmanager)
     case $s in active/enabled) ok "nvidia-fabricmanager 서비스: $s" "nvidia-fabricmanager service: $s" ;;
-               active/*) wrn "nvidia-fabricmanager 서비스가 enable되어 있지 않습니다($s)." "nvidia-fabricmanager service is not enabled ($s)." ;;
-               *) bad "nvidia-fabricmanager 서비스가 동작하지 않습니다($s)." "nvidia-fabricmanager service is not running ($s)." ;; esac
+               active/disabled) wrn "nvidia-fabricmanager 서비스가 enable되어 있지 않습니다($s)." "nvidia-fabricmanager service is not enabled ($s)."; fx "Fabric Manager 서비스 켜기" "Start the Fabric Manager service" ;;
+               active/*) ok "nvidia-fabricmanager 서비스: $s" "nvidia-fabricmanager service: $s" ;;
+               *) bad "nvidia-fabricmanager 서비스가 동작하지 않습니다($s)." "nvidia-fabricmanager service is not running ($s)."
+                  [ -n "${fm// /}" ] && fx "Fabric Manager 서비스 켜기" "Start the Fabric Manager service" ;; esac
   fi
   if [ -n "$fab" ]; then
     if [ "$(sort -u <<<"$fab")" = Completed ]; then ok "Fabric 상태: 전 GPU Completed" "Fabric state: all GPUs Completed"
@@ -349,7 +352,7 @@ chk_hgx() {
 
 chk_cuda() {
   sec "CUDA" "CUDA"
-  local d link v jv list="" cfg pk maj need=0 x
+  local d link v jv list="" pk maj need=0 x
   for d in "$R"/usr/local/cuda-*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     v=${d##*cuda-}
@@ -369,9 +372,19 @@ chk_cuda() {
     else bad "/usr/local/cuda 링크가 깨져 있습니다($link 없음)." "/usr/local/cuda symlink is broken ($link missing)."; fi
   elif [ -d "$R/usr/local/cuda" ]; then info "/usr/local/cuda 는 링크가 아닌 실제 디렉터리입니다." "/usr/local/cuda is a real directory, not a symlink."
   else wrn "/usr/local/cuda 링크가 없습니다(버전 디렉터리 직접 지정 필요)." "/usr/local/cuda symlink missing (version directory must be used directly)."; fi
-  cfg=$(grep -rsl -i 'cuda' "$R"/etc/profile.d "$R"/etc/environment "$R"/etc/profile "$R"/etc/bash.bashrc "$R"/etc/bashrc "$R"/root/.bashrc "$R"/root/.bash_profile "$R"/root/.profile 2>/dev/null | tr '\n' ' ')
-  if [ -n "$cfg" ]; then ok "PATH 설정 있음: $cfg" "PATH configured in: $cfg"
-  else wrn "PATH에 CUDA를 넣는 설정이 없습니다(/etc/profile.d, bashrc 등). nvcc가 바로 실행되지 않습니다." "No PATH setting for CUDA found (/etc/profile.d, bashrc ...). nvcc will not run directly."; fi
+  local f good="" stale="" typo=""
+  for f in "$R/etc/bash.bashrc" "$R/etc/bashrc" "$R"/etc/profile.d/*.sh "$R/etc/environment" "$R/etc/profile" "$R/root/.bashrc" "$R/root/.bash_profile" "$R/root/.profile"; do
+    [ -f "$f" ] || continue
+    for x in $(grep -v '^ *#' "$f" | grep -oE '/usr/local/cuda[-0-9.]*/bin' | sort -u); do
+      if [ -d "$R$x" ]; then good="$good ${f#"$R"}($x)"; else stale="$stale ${f#"$R"}($x)"; fi
+    done
+    grep -v '^ *#' "$f" | grep -qE 'LD_LIBRARY_PATH=[^#]*:LD_LIBRARY_PATH' && typo="$typo ${f#"$R"}"
+  done
+  if [ -n "$good" ]; then ok "PATH 설정 있음:$good" "PATH is set:$good"
+  else wrn "PATH에 CUDA를 넣는 설정이 없습니다(/etc/bash.bashrc 등). nvcc가 바로 실행되지 않습니다." "No PATH setting for CUDA found (/etc/bash.bashrc ...). nvcc will not run directly."; fi
+  [ -n "$stale" ] && wrn "PATH 설정이 없는 경로를 가리킵니다:$stale" "A PATH setting points to a directory that does not exist:$stale"
+  [ -n "$typo" ] && wrn "LD_LIBRARY_PATH 줄에 \$ 가 빠져 있습니다(:LD_LIBRARY_PATH -> :\$LD_LIBRARY_PATH):$typo" "A LD_LIBRARY_PATH line lacks the \$ (:LD_LIBRARY_PATH -> :\$LD_LIBRARY_PATH):$typo"
+  if [ -z "$good" ] || [ -n "$stale$typo" ]; then fx "CUDA 경로(PATH) 설정" "CUDA PATH setting"; fi
   x=$(grep -rsl -i 'cuda' "$R"/etc/ld.so.conf.d 2>/dev/null | tr '\n' ' ')
   [ -n "$x" ] && info "라이브러리 경로(ld.so.conf.d): $x" "Library path (ld.so.conf.d): $x"
   have nvcc && info "현재 셸의 nvcc: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))" "nvcc in this shell: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))"
@@ -483,13 +496,14 @@ chk_autoupd() {
     if [ "${un:-0}" = 0 ]; then ok "자동 업그레이드 꺼짐 (Unattended-Upgrade=${un:-unset})" "Automatic upgrade is OFF (Unattended-Upgrade=${un:-unset})"; st_k="꺼짐"; st_e="off"
     else bad "자동 업그레이드가 켜져 있습니다(Unattended-Upgrade=$un). 커널/드라이버가 자동으로 바뀔 수 있습니다." "Automatic upgrade is ON (Unattended-Upgrade=$un). Kernel/driver may change by itself."; st_k="켜짐"; st_e="ON"
          grep -sE 'nvidia|linux-' /etc/apt/apt.conf.d/50unattended-upgrades | grep -v '^ *//' | head -5 | raw; fi
+    if [ "${un:-0}" != 0 ] || [ "${up:-0}" != 0 ] || [ "${dl:-0}" != 0 ]; then fx "자동 업데이트 끄기" "Turn off automatic updates"; fi
     if [ "${up:-0}" = 0 ]; then ok "패키지 목록 자동 갱신 꺼짐 (Update-Package-Lists=${up:-unset})" "Automatic package-list update is OFF (Update-Package-Lists=${up:-unset})"
     else info "패키지 목록 자동 갱신은 켜져 있습니다(Update-Package-Lists=$up, 설치는 안 함)." "Automatic package-list update is on (Update-Package-Lists=$up, installs nothing)."; fi
     [ "${dl:-0}" != 0 ] && wrn "업그레이드 패키지 자동 다운로드가 켜져 있습니다(Download-Upgradeable-Packages=$dl)." "Automatic download of upgrades is on (Download-Upgradeable-Packages=$dl)."
     info "타이머: apt-daily $(svc apt-daily.timer), apt-daily-upgrade $(svc apt-daily-upgrade.timer) (위 값이 0이면 타이머가 돌아도 설치하지 않음)" "Timers: apt-daily $(svc apt-daily.timer), apt-daily-upgrade $(svc apt-daily-upgrade.timer) (with the values above at 0 the timers install nothing)"
     s=$(apt-mark showhold 2>/dev/null | grep -E '^linux-' | tr '\n' ' ')
     if [ -n "$s" ]; then ok "커널 hold 설정됨: $s" "Kernel packages on hold: $s"; st_k="$st_k, 커널 hold"; st_e="$st_e, kernel held"
-    else info "커널 hold 없음: 누가 apt upgrade를 치면 커널이 올라갑니다(고정하려면 apt-mark hold)." "No kernel hold: a manual apt upgrade will move the kernel (pin with apt-mark hold)."; st_k="$st_k, 커널 hold 없음"; st_e="$st_e, kernel not held"; fi
+    else info "커널 hold 없음: 누가 apt upgrade를 치면 커널이 올라갑니다(고정하려면 apt-mark hold)." "No kernel hold: a manual apt upgrade will move the kernel (pin with apt-mark hold)."; st_k="$st_k, 커널 hold 없음"; st_e="$st_e, kernel not held"; fx "커널 고정(hold)" "Pin the kernel (hold)"; fi
     kv AUTO_UPGRADE "$([ "${un:-0}" = 0 ] && echo off || echo on)"
   elif [ "$FAM" = rpm ]; then
     for f in dnf-automatic-install.timer dnf-automatic.timer dnf-automatic-download.timer; do
@@ -705,7 +719,7 @@ chk_boot() {
   local sb s
   if lsmodq nouveau; then bad "nouveau 모듈이 로드되어 있습니다." "nouveau module is loaded."
   elif grep -rqs 'blacklist *nouveau' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d; then ok "nouveau 차단 설정 있음" "nouveau is blacklisted"
-  else info "nouveau는 로드되지 않았지만 blacklist 설정은 없습니다." "nouveau is not loaded, but no blacklist entry exists."; fi
+  else info "nouveau는 로드되지 않았지만 blacklist 설정은 없습니다." "nouveau is not loaded, but no blacklist entry exists."; fx "nouveau 차단" "Block nouveau"; fi
   sb=unknown; have mokutil && sb=$(mokutil --sb-state 2>/dev/null | awk '/SecureBoot/{print $2; exit}')
   case ${sb:-unknown} in
     enabled)  wrn "Secure Boot 켜짐: 드라이버 업데이트 시 모듈 서명(MOK)이 필요합니다." "Secure Boot is ON: driver updates need module signing (MOK)." ;;
@@ -713,7 +727,12 @@ chk_boot() {
     *)        info "Secure Boot 상태 확인 불가" "Secure Boot state unknown" ;;
   esac
   s=$(svc nvidia-persistenced)
-  case $s in active/*) ok "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;; *) info "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;; esac
+  case $s in
+    active/disabled) info "nvidia-persistenced 서비스: $s (부팅 때 자동 시작 안 됨)" "nvidia-persistenced service: $s (not started at boot)"; fx "nvidia-persistenced 서비스 켜기" "Start the nvidia-persistenced service" ;;
+    active/*) ok "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;;
+    */none|unknown/*) info "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;;
+    *) info "nvidia-persistenced 서비스가 꺼져 있습니다: $s" "nvidia-persistenced service is not running: $s"; fx "nvidia-persistenced 서비스 켜기" "Start the nvidia-persistenced service" ;;
+  esac
   info "cmdline: $(cut -c1-200 /proc/cmdline)"
   kv SECURE_BOOT "${sb:-unknown}"
   sm "SecureBoot ${sb:-unknown}"
@@ -750,6 +769,8 @@ render() { # render <ko|en> : header + checklist + issue list + details
     if [ $((nf + nw)) -gt 0 ]; then echo; echo "[확인할 항목]"
       for x in "${FK[@]+"${FK[@]}"}"; do echo "  [문제] $x"; done
       for x in "${WK[@]+"${WK[@]}"}"; do echo "  [주의] $x"; done; fi
+    if [ ${#FXK[@]} -gt 0 ]; then echo; echo "[nvfix로 바로 고칠 수 있는 항목]  실행: sudo nvfix  (미리 보기: sudo nvfix --dry-run)"
+      for x in "${FXK[@]}"; do echo "  - $x"; done; fi
     echo; echo "[상세]"; cat "$KO"; printf '\n■ 요약값 (이름 = 값, 다른 도구가 읽어 가는 용도)\n'
   else
     if   [ "$nf" -gt 0 ]; then echo "RESULT: $nf FAIL, $nw WARN -> fix before updating"
@@ -760,6 +781,8 @@ render() { # render <ko|en> : header + checklist + issue list + details
     if [ $((nf + nw)) -gt 0 ]; then echo; echo "[ITEMS TO REVIEW]"
       for x in "${FE[@]+"${FE[@]}"}"; do echo "  [FAIL] $x"; done
       for x in "${WE[@]+"${WE[@]}"}"; do echo "  [WARN] $x"; done; fi
+    if [ ${#FXE[@]} -gt 0 ]; then echo; echo "[ITEMS THAT nvfix CAN FIX]  run: sudo nvfix  (preview: sudo nvfix --dry-run)"
+      for x in "${FXE[@]}"; do echo "  - $x"; done; fi
     echo; echo "[DETAILS]"; cat "$EN"; printf '\n--- Summary values (name = value, read by other tools) ---\n'
   fi
   printf '  %s\n' "${KV[@]+"${KV[@]}"}"

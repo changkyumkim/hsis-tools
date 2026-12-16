@@ -25,14 +25,15 @@ fi
 D=build/${PKG}_${VER}_all
 install -Dm755 tools/nvcheck.sh       "$D/usr/bin/nvcheck"
 install -Dm755 tools/mkbond.sh        "$D/usr/bin/mkbond"
+install -Dm755 tools/nvfix.sh         "$D/usr/bin/nvfix"
 install -Dm755 tools/hsis-tools.sh    "$D/usr/bin/hsis-tools"
 # tool list (with versions read from the scripts) and change log, shown by the hsis-tools command
 mkdir -p "$D/usr/share/$PKG"
 echo "$VER" > "$D/usr/share/$PKG/VERSION"
 NVV=$(sed -n 's/^TOOLVER=//p' tools/nvcheck.sh | head -1)
 MBV=$(sed -n 's/^VERSION="\(.*\)"/\1/p' tools/mkbond.sh | head -1)
-grep -v '^#' packaging/TOOLS | grep . | awk -F' *[|] *' -v nv="$NVV" -v mb="$MBV" \
-  '{v = ($1 == "nvcheck") ? nv : ($1 == "mkbond") ? mb : "-"; printf "%s | %s | %s | %s | %s\n", $1, v, $2, $3, $4}' > "$D/usr/share/$PKG/TOOLS"
+grep -v '^#' packaging/TOOLS | grep . | awk -F' *[|] *' -v nv="$NVV" -v mb="$MBV" -v nf="$(sed -n 's/^TOOLVER=//p' tools/nvfix.sh | head -1)" \
+  '{v = ($1 == "nvcheck") ? nv : ($1 == "mkbond") ? mb : ($1 == "nvfix") ? nf : "-"; printf "%s | %s | %s | %s | %s\n", $1, v, $2, $3, $4}' > "$D/usr/share/$PKG/TOOLS"
 grep -v '^#' packaging/CHANGELOG | grep . > "$D/usr/share/$PKG/CHANGELOG"
 head -1 "$D/usr/share/$PKG/CHANGELOG" | grep -q "^$VER " || { echo "ERROR: packaging/CHANGELOG has no entry for version $VER at the top"; exit 1; }
 install -Dm644 packaging/nvcheck.1    "$D/usr/share/man/man1/nvcheck.1"
@@ -93,6 +94,9 @@ Description: HSIS tools for Supermicro GPU server engineers
  .
  mkbond - interactive network bonding setup (netplan on Ubuntu, nmcli on
  RHEL) with backup, dry-run and automatic rollback.
+ .
+ nvfix - fixes the simple problems nvcheck reports (automatic updates,
+ kernel hold, Fabric Manager service, CUDA PATH ...), asking before each change.
  .
  hsis-tools - lists the tools in this package and the recent changes.
 CTL
@@ -167,6 +171,8 @@ sudo apt install ./${PKG}_latest_all.deb</pre>
 <h2>사용</h2>
 <pre>hsis-tools              # 들어 있는 도구와 최근 변경
 sudo nvcheck            # 점검
+sudo nvfix --dry-run    # 점검에서 나온 간단한 문제 조치: 미리 보기
+sudo nvfix              # 하나씩 물어보고 조치
 nvcheck -h              # 옵션 안내
 sudo mkbond --dry-run   # 본딩: 계획만 보기(아무것도 안 바꿈)
 sudo mkbond             # 본딩: 질문에 답하면서 설정

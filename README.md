@@ -3,6 +3,7 @@
 Supermicro GPU 서버 엔지니어용 도구 모음 (apt 패키지 + apt 레포).
 
 - `nvcheck` : GPU 서버 점검 (읽기 전용). `sudo nvcheck`, 옵션은 `nvcheck -h`
+- `nvfix` : nvcheck에서 나온 간단한 문제 조치(항목마다 물어봄). `sudo nvfix --dry-run`
 - `mkbond` : 네트워크 본딩과 다른 인터페이스 IP 설정. `sudo mkbond --dry-run`
 - `hsis-tools` : 들어 있는 도구와 변경 내역 보기
 

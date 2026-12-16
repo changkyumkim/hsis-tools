@@ -1,3 +1,4 @@
 # name | how to run | english | korean
 nvcheck | sudo nvcheck | GPU server health check (read-only, changes nothing). Help: nvcheck -h | GPU 서버 점검 (읽기 전용, 서버를 바꾸지 않음). 도움말: nvcheck -h
+nvfix | sudo nvfix --dry-run | Fixes the simple problems nvcheck reports (auto update, kernel hold, Fabric Manager service, CUDA PATH, nouveau). Asks before each change. Help: nvfix -h | nvcheck에서 나온 간단한 문제 조치 (자동 업데이트, 커널 고정, Fabric Manager 서비스, CUDA 경로, nouveau). 항목마다 물어봄. 도움말: nvfix -h
 mkbond | sudo mkbond --dry-run | Network bonding and IPs for other interfaces, asks questions. --dry-run only shows the plan. Help: mkbond --help | 네트워크 본딩과 다른 인터페이스 IP 설정 (질문에 답하는 방식). --dry-run은 계획만 표시. 도움말: mkbond --help

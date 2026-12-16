@@ -1,4 +1,5 @@
 # version | date | english | korean      (newest first; one line per version)
+1.7.0 | 2026-12-16 | New: nvfix (fixes simple problems, asks first). nvcheck 1.5.0: lists what nvfix can fix, stricter CUDA PATH check | nvfix 추가(간단한 문제 조치, 항목마다 확인). nvcheck 1.5.0: nvfix로 고칠 수 있는 항목 표시, CUDA 경로 검사 강화
 1.6.0 | 2026-12-16 | mkbond 1.2: IPs for other interfaces (e.g. InfiniBand) in sequence, no-bond mode. New command: hsis-tools | mkbond 1.2: 다른 인터페이스(IB 등)에 연속 IP 부여, 본드 없이 IP만 설정. hsis-tools 명령 추가
 1.5.0 | 2026-12-16 | mkbond added. nvcheck: PCIe switch endpoint no longer listed as SAS HBA | mkbond 추가. nvcheck: PCIe 스위치 관리 장치를 SAS HBA로 표시하던 문제 수정
 1.4.0 | 2026-12-16 | nvcheck: RAID section (S/W RAID, VROC, H/W RAID), readable summary names | nvcheck: RAID 구성 구분(S/W RAID, VROC, H/W RAID), 요약값 이름 정리

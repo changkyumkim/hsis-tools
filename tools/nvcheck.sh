@@ -6,7 +6,7 @@
 #   Report file nvcheck-<host>-<date>.txt is saved in Korean (use -e for English).
 set -u
 export LC_ALL=C
-TOOLVER=1.4.0
+TOOLVER=1.4.1
 R=${NVCHECK_ROOT:-}            # test-only path prefix (normally empty)
 SAVE=1; LK=1; FORCE_EN=0
 case "${TERM:-dumb}" in linux|vt100|vt102|vt220|dumb) LK=0 ;; esac   # consoles that cannot draw Korean
@@ -604,7 +604,7 @@ chk_raid() {
     grep -i '\[0104\]' <<<"$x" | grep -vi 'Intel' | cut -d' ' -f2- | cut -c1-110 > "$TMPF"
     nhw=$(grep -c . "$TMPF")
     if [ "$nhw" -gt 0 ]; then info "H/W RAID 컨트롤러 ${nhw}개:" "H/W RAID controllers: $nhw"; raw < "$TMPF"; fi
-    grep -i '\[0107\]' <<<"$x" | cut -d' ' -f2- | cut -c1-110 > "$TMPF"
+    grep -i '\[0107\]' <<<"$x" | grep -vi 'Switch management endpoint' | cut -d' ' -f2- | cut -c1-110 > "$TMPF"
     [ -s "$TMPF" ] && { info "SAS HBA (RAID 아님, 디스크를 그대로 OS에 전달):" "SAS HBA (not RAID, passes disks straight to the OS):"; raw < "$TMPF"; }
     grep -i '\[0108\]' <<<"$x" | grep -i 'Marvell' | cut -d' ' -f2- | cut -c1-110 > "$TMPF"
     [ -s "$TMPF" ] && { nhw=$((nhw+1)); info "Marvell NVMe RAID 컨트롤러 (M.2 부트용 H/W RAID 가능):" "Marvell NVMe RAID controller (possible H/W RAID for M.2 boot):"; raw < "$TMPF"; }

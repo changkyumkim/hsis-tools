@@ -24,6 +24,7 @@ fi
 # 1) package ---------------------------------------------------------------
 D=build/${PKG}_${VER}_all
 install -Dm755 tools/nvcheck.sh       "$D/usr/bin/nvcheck"
+install -Dm755 tools/mkbond.sh        "$D/usr/bin/mkbond"
 install -Dm644 packaging/nvcheck.1    "$D/usr/share/man/man1/nvcheck.1"
 gzip -9n "$D/usr/share/man/man1/nvcheck.1"
 install -Dm644 README.md              "$D/usr/share/doc/$PKG/README.md"
@@ -68,12 +69,15 @@ Section: admin
 Priority: optional
 Architecture: all
 Depends: bash, coreutils
-Recommends: pciutils, dmidecode, ipmitool
+Recommends: pciutils, dmidecode, ipmitool, iproute2
 Maintainer: $MAINT
 Description: HSIS tools for Supermicro GPU server engineers
  nvcheck - read-only health check of a GPU server: NVIDIA driver,
  Fabric Manager (HGX), CUDA, OFED, GDS, automatic updates, Xid history,
- BMC events and more. It changes nothing on the system.
+ BMC events, RAID and disks. It changes nothing on the system.
+ .
+ mkbond - interactive network bonding setup (netplan on Ubuntu, nmcli on
+ RHEL) with backup, dry-run and automatic rollback.
 CTL
 POOL=public/pool/$COMP/h/$PKG; mkdir -p "$POOL"
 dpkg-deb --root-owner-group --build "$D" "$POOL/${PKG}_${VER}_all.deb" >/dev/null
@@ -126,7 +130,8 @@ cat > index.html <<HTML
 <style>body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.6}
 pre{background:#f3f4f6;padding:.8rem;border-radius:6px;overflow-x:auto}h2{margin-top:2rem}</style>
 <h1>HSIS Tools $VER</h1>
-<p>Supermicro GPU 서버 엔지니어용 도구 모음입니다. 현재 포함: <b>nvcheck</b> (GPU 서버 점검, 읽기 전용).</p>
+<p>Supermicro GPU 서버 엔지니어용 도구 모음입니다.</p>
+<ul><li><b>nvcheck</b> : GPU 서버 점검 (읽기 전용)</li><li><b>mkbond</b> : 네트워크 본딩 설정 (질문에 답하는 방식, 백업과 자동 원복 포함)</li></ul>
 <h2>설치 (Ubuntu)</h2>
 <p>deb 파일 하나만 설치하면 됩니다. 인터넷이 되는 서버에서는 설치할 때 이 레포가 자동으로 등록됩니다.</p>
 <pre>wget $REPO_URL/${PKG}_latest_all.deb
@@ -138,8 +143,11 @@ sudo apt install ./${PKG}_latest_all.deb</pre>
 <h2>한 줄 설치 (curl)</h2>
 <pre>curl -fsSL $REPO_URL/install.sh | sudo sh</pre>
 <h2>사용</h2>
-<pre>sudo nvcheck        # 점검
-nvcheck -h          # 옵션 안내</pre>
+<pre>sudo nvcheck            # 점검
+nvcheck -h              # 옵션 안내
+sudo mkbond --dry-run   # 본딩: 계획만 보기(아무것도 안 바꿈)
+sudo mkbond             # 본딩: 질문에 답하면서 설정
+mkbond --help           # 본딩 옵션 안내</pre>
 </html>
 HTML
 echo "built: public/ ($(find . -type f | wc -l) files), package ${PKG}_${VER}_all.deb, url $REPO_URL"

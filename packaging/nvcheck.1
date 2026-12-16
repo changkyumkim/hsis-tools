@@ -1,0 +1,28 @@
+.TH NVCHECK 1 "December 2026" "hsis-tools" "HSIS Tools"
+.SH NAME
+nvcheck \- read-only health check for Supermicro GPU servers
+.SH SYNOPSIS
+.B sudo nvcheck
+[\fB\-e\fR] [\fB\-k\fR] [\fB\-n\fR] [\fB\-h\fR]
+.SH DESCRIPTION
+Checks the NVIDIA driver, Fabric Manager (HGX), CUDA, Mellanox OFED, GDS,
+automatic update settings, Xid history, BMC events and sensors, disk space
+and boot settings. It prints a checklist followed by details and saves a
+report file nvcheck-<host>-<date>.txt. It changes nothing on the system.
+.SH OPTIONS
+.TP
+.B \-e
+English for both the screen and the saved file.
+.TP
+.B \-k
+Force Korean on screen.
+.TP
+.B \-n
+Do not save the report file.
+.TP
+.B \-h, \-\-help
+Show help.
+.SH NOTES
+On a local console (KVM/IPMI) Korean cannot be displayed, so the output is
+English automatically. Over SSH it is Korean. Marks: [O] ok, [!] warning,
+[X] fail, [-] not applicable.

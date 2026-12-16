@@ -1,0 +1,635 @@
+#!/usr/bin/env bash
+# nvcheck.sh - Supermicro GPU server check tool (read-only: changes nothing)
+#   sudo ./nvcheck.sh        auto language: local console -> English, SSH -> Korean
+#   sudo ./nvcheck.sh -e     force English        -k  force Korean
+#   sudo ./nvcheck.sh -n     do not save the report file
+#   Report file nvcheck-<host>-<date>.txt is saved in Korean (use -e for English).
+set -u
+export LC_ALL=C
+TOOLVER=1.2.0
+R=${NVCHECK_ROOT:-}            # test-only path prefix (normally empty)
+SAVE=1; LK=1; FORCE_EN=0
+case "${TERM:-dumb}" in linux|vt100|vt102|vt220|dumb) LK=0 ;; esac   # consoles that cannot draw Korean
+HELP=0
+PROG=$0; command -v "$(basename "$0")" >/dev/null 2>&1 && PROG=$(basename "$0")   # installed: "nvcheck", local: "./nvcheck.sh"
+for a in "$@"; do case $a in -n) SAVE=0 ;; -e) LK=0; FORCE_EN=1 ;; -k) LK=1 ;; -h|--help|-help) HELP=1 ;; *) HELP=2 ;; esac; done
+usage() {
+  if [ $LK = 1 ]; then cat <<U
+nvcheck $TOOLVER - Supermicro GPU 서버 점검 (읽기 전용: 서버를 바꾸지 않습니다)
+
+사용법: sudo $PROG [옵션]
+  (옵션 없음)   점검 -> 화면 출력 + nvcheck-<호스트>-<날짜>.txt 저장
+  -e            화면과 저장 파일을 모두 영어로
+  -k            화면을 한글로 강제 (SSH에서 영어로 나올 때)
+  -n            파일을 저장하지 않음
+  -h, --help    이 안내
+
+언어: 로컬 콘솔(KVM/IPMI 화면)은 한글이 깨져서 자동으로 영어로 나옵니다. SSH에서는 한글입니다.
+      저장 파일은 보고용이라 기본이 한글입니다(PC에서 열어 보세요).
+표시: [O] 정상   [!] 주의   [X] 문제   [-] 해당 없음
+U
+  else cat <<U
+nvcheck $TOOLVER - Supermicro GPU server check (read-only: changes nothing)
+
+Usage: sudo $PROG [option]
+  (no option)   run the check -> print + save nvcheck-<host>-<date>.txt
+  -e            English for both the screen and the saved file
+  -k            force Korean on screen (garbled on a local console)
+  -n            do not save the file
+  -h, --help    this help
+
+Language: a local console (KVM/IPMI screen) cannot draw Korean, so it prints English automatically.
+          Over SSH it prints Korean. The saved file is Korean by default (open it on a PC).
+Marks: [O] ok   [!] warning   [X] fail   [-] not applicable
+U
+  fi
+}
+if [ $HELP != 0 ]; then usage; [ $HELP = 2 ] && exit 1; exit 0; fi
+ROOT=0; [ "$(id -u)" = 0 ] && ROOT=1
+KO=$(mktemp); EN=$(mktemp); PKF=$(mktemp); TMPF=$(mktemp); trap 'rm -f "$KO" "$EN" "$PKF" "$TMPF"' EXIT
+FK=(); FE=(); WK=(); WE=(); CLK=(); CLE=(); KV=()
+CURK=""; CURE=""; SST=O; SSK=""; SSE=""
+
+have() { command -v "$1" >/dev/null 2>&1; }
+t()    { timeout "${TMO:-20}" "$@" 2>/dev/null; }
+osr()  { sed -n "s/^$1=//p" "$R/etc/os-release" 2>/dev/null | head -1 | tr -d '"'; }
+# every message takes (korean, english); english defaults to the korean text when it is plain ASCII
+out()  { printf '%s\n' "$1" >>"$KO"; printf '%s\n' "${2:-$1}" >>"$EN"; }
+endsec() { [ -n "$CURK" ] && { CLK+=(" [$SST] $CURK : $SSK"); CLE+=(" [$SST] $CURE : $SSE"); }; }
+sec()  { endsec; CURK=$1; CURE=$2; SST=O; SSK=""; SSE=""; out "" ""; out "■ $1" "--- $2 ---"; }
+sm()   { SSK=$1; SSE=${2:-$1}; }
+na()   { SST=-; }
+ok()   { out "  [OK]   $1" "  [OK]   ${2:-$1}"; }
+info() { out "  [정보] $1" "  [INFO] ${2:-$1}"; }
+wrn()  { out "  [주의] $1" "  [WARN] ${2:-$1}"; WK+=("$CURK: $1"); WE+=("$CURE: ${2:-$1}"); [ "$SST" = X ] || SST='!'; }
+bad()  { out "  [문제] $1" "  [FAIL] ${2:-$1}"; FK+=("$CURK: $1"); FE+=("$CURE: ${2:-$1}"); SST=X; }
+raw()  { sed 's/^/         /' | tee -a "$KO" >>"$EN"; }
+kv()   { KV+=("$1=$2"); }
+svc()  { local a e; a=$(systemctl is-active "$1" 2>/dev/null); e=$(systemctl is-enabled "$1" 2>/dev/null)
+         echo "${a:-unknown}/${e:-none}"; }
+pkgs() { awk -v re="$1" '$1 ~ re {print $1"="$2}' "$PKF" | tr '\n' ' '; }
+upv()  { local v=${1#*=}; v=${v#*:}; echo "${v%%-*}"; }
+lsmodq() { grep -q "^$1 " "$R/proc/modules" 2>/dev/null; }
+
+base() {
+  HOST=$(hostname -s 2>/dev/null || hostname)
+  OS_ID=$(osr ID); OS_VER=$(osr VERSION_ID); OS_NAME=$(osr PRETTY_NAME)
+  case " $OS_ID $(osr ID_LIKE) " in
+    *" ubuntu "*|*" debian "*) FAM=deb ;;
+    *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*) FAM=rpm ;;
+    *) FAM=unknown ;;
+  esac
+  KREL=$(uname -r)
+  if [ "$FAM" = deb ]; then
+    dpkg-query -W -f='${db:Status-Abbrev}|${binary:Package}|${Version}\n' 2>/dev/null |
+      awk -F'|' -v a=":$(dpkg --print-architecture)" '$1 ~ /^[ih]i/ {sub(a"$","",$2); print $2, $3}' > "$PKF"
+  elif [ "$FAM" = rpm ]; then
+    rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null | sort > "$PKF"
+  fi
+  SMI=0; have nvidia-smi && t nvidia-smi -L >/dev/null && SMI=1
+}
+
+chk_system() {
+  sec "시스템" "System"
+  local man prod="" ser board ce=0 ue=0 f up
+  BIOSV=""; BIOSD=""
+  if have dmidecode && [ $ROOT = 1 ]; then
+    d() { t dmidecode -s "$1" | grep -v '^#' | head -1; }
+    man=$(d system-manufacturer); prod=$(d system-product-name); ser=$(d system-serial-number); board=$(d baseboard-product-name)
+    BIOSV=$(d bios-version); BIOSD=$(d bios-release-date)
+    info "모델: $man $prod / 보드: $board / S/N: $ser" "Model: $man $prod / Board: $board / S/N: $ser"
+    [[ $man == *[Ss]uper* ]] || info "제조사가 Supermicro로 표시되지 않습니다($man)." "Manufacturer is not reported as Supermicro ($man)."
+    kv MODEL "$prod"; kv BOARD "$board"; kv SERIAL "$ser"
+  elif have dmidecode; then wrn "root가 아니어서 모델/BIOS 정보를 읽지 못했습니다." "Not root: cannot read model/BIOS info."
+  else wrn "dmidecode가 없어 모델/BIOS 정보를 읽지 못했습니다." "dmidecode not installed: cannot read model/BIOS info."; fi
+  up=$(uptime -p 2>/dev/null | sed 's/^up //')
+  info "OS: $OS_NAME / 커널: $KREL / 가동: $up" "OS: $OS_NAME / Kernel: $KREL / Uptime: $up"
+  f=$(lscpu 2>/dev/null | awk -F': +' '/^Model name/{m=$2} /^Socket/{s=$2} END{print m" x"s}')
+  info "CPU: $f / 메모리: $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)" "CPU: $f / Memory: $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)"
+  kv OS "$OS_ID $OS_VER"; kv KERNEL "$KREL"
+  for f in "$R"/sys/devices/system/edac/mc/mc*/ce_count; do [ -r "$f" ] && ce=$((ce + $(cat "$f"))); done
+  for f in "$R"/sys/devices/system/edac/mc/mc*/ue_count; do [ -r "$f" ] && ue=$((ue + $(cat "$f"))); done
+  [ "$ue" -gt 0 ] && bad "메모리 UE(정정 불가) ${ue}건 (EDAC)" "Memory UE (uncorrectable) x$ue (EDAC)"
+  [ "$ce" -gt 0 ] && wrn "메모리 CE(정정됨) ${ce}건 (EDAC)" "Memory CE (corrected) x$ce (EDAC)"
+  [ "$ue$ce" = 00 ] && ok "메모리 ECC 오류 없음 (EDAC)" "No memory ECC errors (EDAC)"
+  sm "${prod:-?}, $OS_ID $OS_VER, $KREL"
+}
+
+chk_fw() {
+  sec "BIOS / BMC" "BIOS / BMC"
+  local mc rev="" aux ip
+  [ -n "$BIOSV" ] && info "BIOS: $BIOSV ($BIOSD)"; kv BIOS "$BIOSV"
+  have ipmicfg && [ $ROOT = 1 ] && info "BMC(ipmicfg): $(t ipmicfg -ver | tr '\n' ' ')"
+  if have ipmitool && [ $ROOT = 1 ]; then
+    mc=$(t ipmitool mc info)
+    if [ -n "$mc" ]; then
+      rev=$(awk -F': ' '/^Firmware Revision/{print $2}' <<<"$mc")
+      aux=$(awk '/^Aux Firmware Rev Info/{f=1;next} f&&/0x/{sub(/0x/,"",$1); printf "%s ", $1; next} f{exit}' <<<"$mc" | sed 's/ $//')
+      ip=$(t ipmitool lan print 1 | awk -F': ' '/^IP Address  /{print $2}')
+      info "BMC: 펌웨어 $rev (aux ${aux:--}) / IP ${ip:--}" "BMC: firmware $rev (aux ${aux:--}) / IP ${ip:--}"; kv BMC "$rev"
+    else wrn "ipmitool로 BMC에 접근하지 못했습니다(ipmi 모듈/장치 확인)." "ipmitool cannot reach the BMC (check ipmi modules/device)."; fi
+  elif ! have ipmicfg; then
+    info "ipmitool/ipmicfg가 없어 BMC 정보는 건너뜁니다." "ipmitool/ipmicfg not installed: BMC info skipped."
+  fi
+  sm "BIOS ${BIOSV:-?} / BMC ${rev:-?}"
+}
+
+chk_gpu() {
+  sec "GPU" "GPU"
+  local npci nsmi=0 q line dev cap sta x
+  NGPU=0; GPUNAME=""
+  if have lspci; then npci=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^030[02]/' | wc -l)
+  else npci=-1; info "lspci(pciutils)가 없어 장치 수/링크 확인을 건너뜁니다." "lspci (pciutils) not installed: device count/link check skipped."; fi
+  if [ $SMI = 1 ]; then
+    q=$(t nvidia-smi --query-gpu=index,name,vbios_version,temperature.gpu,persistence_mode,ecc.errors.uncorrected.aggregate.total --format=csv,noheader,nounits)
+    nsmi=$(grep -c . <<<"$q"); NGPU=$nsmi
+    GPUNAME=$(awk -F', ' '{print $2}' <<<"$q" | sort | uniq -c | awk '{n=$1; $1=""; printf "%s x%s ", substr($0,2), n}')
+    x=$(awk -F', ' '{print $3}' <<<"$q" | sort | uniq -c | awk '{printf "%s (x%s) ", $2, $1}')
+    info "모델: $GPUNAME" "Model: $GPUNAME"
+    if [ "$(awk -F', ' '{print $3}' <<<"$q" | sort -u | wc -l)" -gt 1 ] && [ "$(awk -F', ' '{print $2}' <<<"$q" | sort -u | wc -l)" = 1 ]; then
+      wrn "같은 모델인데 VBIOS 버전이 서로 다릅니다: $x" "Same GPU model but different VBIOS versions: $x"
+    else ok "VBIOS: $x"; fi
+    kv GPU "$GPUNAME"; kv VBIOS "$(awk -F', ' '{print $3}' <<<"$q" | sort -u | tr '\n' ' ')"
+    if [ "$npci" -ge 0 ]; then
+      if [ "$npci" = "$nsmi" ]; then ok "인식: PCI ${npci}개 = nvidia-smi ${nsmi}개" "Detected: PCI $npci = nvidia-smi $nsmi"
+      else bad "인식 불일치: PCI ${npci}개 / nvidia-smi ${nsmi}개 (GPU 누락 또는 드라이버 미인식)" "Count mismatch: PCI $npci / nvidia-smi $nsmi (GPU missing or not bound to driver)"; fi
+    fi
+    x=$(awk -F', ' '$4+0 >= 85 {printf "GPU%s %sC ", $1, $4}' <<<"$q")
+    [ -n "$x" ] && wrn "온도 85C 이상: $x" "Temperature >= 85C: $x"
+    grep -q ', Disabled, ' <<<"$q" && info "persistence mode가 꺼진 GPU가 있습니다(nvidia-persistenced 확인)." "Persistence mode is off on some GPUs (check nvidia-persistenced)."
+    if awk -F', ' '$6 ~ /^[0-9]+$/ && $6 > 0 {f=1} END{exit !f}' <<<"$q"; then
+      bad "정정 불가 ECC 오류 누적이 있는 GPU가 있습니다(nvidia-smi -q 확인)." "Some GPUs have uncorrectable ECC errors (see nvidia-smi -q)."
+    else ok "GPU ECC 정정 불가 오류 없음" "No uncorrectable GPU ECC errors"; fi
+    q=$(t nvidia-smi --query-remapped-rows=gpu_bus_id,remapped_rows.uncorrectable,remapped_rows.pending,remapped_rows.failure --format=csv,noheader)
+    if [ -n "$q" ]; then
+      x=$(grep -i ', *yes' <<<"$q" | awk -F', ' '{print $1}' | tr '\n' ' ')
+      [ -n "$x" ] && bad "row remapping 대기/실패 GPU: $x(대기는 재부팅, 실패는 RMA 검토)" "Row remapping pending/failed on: $x(pending: reboot, failed: consider RMA)"
+      awk -F', ' '$2+0 > 0 {f=1} END{exit !f}' <<<"$q" && wrn "정정 불가 오류로 remap된 row가 있는 GPU가 있습니다." "Some GPUs have rows remapped due to uncorrectable errors."
+    fi
+  else
+    [ "$npci" -gt 0 ] && bad "GPU ${npci}개가 PCI에는 보이지만 nvidia-smi가 동작하지 않습니다(드라이버 미설치/미로드)." "$npci GPU(s) visible on PCI but nvidia-smi does not work (driver missing/not loaded)."
+    [ "$npci" = 0 ] && bad "NVIDIA GPU가 PCI에서 보이지 않습니다." "No NVIDIA GPU visible on PCI."
+    NGPU=${npci/-1/0}
+  fi
+  if [ "$npci" -gt 0 ] && [ $ROOT = 1 ]; then
+    : > "$TMPF"
+    for dev in $(lspci -D -n -d 10de: | awk '$2 ~ /^030[02]/ {print $1}'); do
+      line=$(lspci -s "$dev" -vv 2>/dev/null)
+      cap=$(sed -n 's/.*LnkCap:.*Speed \([0-9.]*GT\/s\).*Width \(x[0-9]*\).*/\1 \2/p' <<<"$line" | head -1)
+      sta=$(sed -n 's/.*LnkSta:.*Speed \([0-9.]*GT\/s\).*Width \(x[0-9]*\).*/\1 \2/p' <<<"$line" | head -1)
+      echo "$dev|$cap|$sta" >> "$TMPF"
+    done
+    x=$(awk -F'|' '{split($2,c," "); split($3,s," "); if (c[2]!=s[2]) printf "%s(%s->%s) ", $1, c[2], s[2]}' "$TMPF")
+    if [ -n "$x" ]; then bad "PCIe 링크 폭 저하: $x" "PCIe link width degraded: $x"
+    elif [ "$(cut -d'|' -f3 "$TMPF" | sort -u | wc -l)" -gt 1 ]; then
+      x=$(cut -d'|' -f3 "$TMPF" | sort | uniq -c | awk '{printf "%s %s (x%s) ", $2, $3, $1}')
+      bad "GPU마다 PCIe 링크 상태가 다릅니다: $x" "PCIe link state differs between GPUs: $x"
+    else
+      sta=$(cut -d'|' -f3 "$TMPF" | sort -u); cap=$(cut -d'|' -f2 "$TMPF" | sort -u | head -1)
+      if [ "$sta" = "$cap" ]; then ok "PCIe 링크: 전부 $sta (최대치)" "PCIe link: all $sta (maximum)"
+      else ok "PCIe 링크: 폭 ${sta#* } 정상 / 속도 ${sta% *} (GPU 최대 ${cap% *}. idle 절전이나 플랫폼 세대 한계면 정상)" "PCIe link: width ${sta#* } OK / speed ${sta% *} (GPU max ${cap% *}; normal if idle power saving or platform limit)"; fi
+    fi
+  fi
+  kv NGPU "$NGPU"
+  sm "${GPUNAME:-nvidia-smi 불가}" "${GPUNAME:-nvidia-smi not working}"
+  return 0
+}
+
+chk_driver() {
+  sec "NVIDIA 드라이버" "NVIDIA driver"
+  local core lic run=no v1 pol held np ok_k ok_e n
+  LOADED=$(cat "$R/sys/module/nvidia/version" 2>/dev/null); ONDISK=$(modinfo -F version nvidia 2>/dev/null)
+  lic=$(modinfo -F license nvidia 2>/dev/null)
+  case "$lic" in *MIT*) KMOD=open ;; NVIDIA) KMOD=proprietary ;; *) KMOD=unknown ;; esac
+  DKMS=no; have dkms && dkms status 2>/dev/null | grep -qi '^nvidia' && DKMS=yes
+  [ -x "$R/usr/bin/nvidia-uninstall" ] && run=yes
+  core='^(nvidia-kernel-common|nvidia-kernel-source|nvidia-dkms|nvidia-driver|nvidia-headless|libnvidia-compute|nvidia-utils|nvidia-open|nvidia-kmod-common|kmod-nvidia|nvidia-x11-drv|xorg-x11-drv-nvidia|akmod-nvidia)'
+  PKGDRV=$(awk -v re="$core" '$1 ~ re && $1 !~ /local-repo|pinning/ {v=$2; sub(/^[0-9]+:/,"",v); sub(/-.*/,"",v); print v}' "$PKF" | sort -V | tail -1)
+  DRV=${PKGDRV:-${ONDISK:-$LOADED}}
+  ORIGIN=-; ok_k=""; ok_e=""
+  if [ -n "$PKGDRV" ]; then
+    v1=$(awk -v re="$core" -v d="$PKGDRV" '$1 ~ re && index($2,d) {print $1"="$2; exit}' "$PKF")
+    if [ "$FAM" = deb ]; then
+      pol=$(apt-cache policy "${v1%%=*}" 2>/dev/null | awk '/\*\*\*/{f=1;next} f && /^        /{print;next} f{exit}')
+      if   grep -qE '^nvidia.*-server' "$PKF"; then ORIGIN=ubuntu-archive
+      elif [[ $pol == *nvidia* || $pol == *cuda* ]]; then ORIGIN=nvidia-repo
+      elif [[ $pol == *launchpad* ]]; then ORIGIN=ppa
+      elif [[ $pol == *ubuntu.com* || $v1 =~ ubuntu[0-9]+\.[0-9][0-9]\.[0-9][0-9] ]]; then ORIGIN=ubuntu-archive
+      else ORIGIN="nvidia-repo?"; fi
+    else
+      if grep -qE '^(akmod-nvidia|xorg-x11-drv-nvidia)' "$PKF"; then ORIGIN=rpmfusion
+      elif grep -qE '^(kmod-nvidia|nvidia-x11-drv).*elrepo' "$PKF"; then ORIGIN=elrepo
+      else ORIGIN=nvidia-repo; fi
+    fi
+  fi
+  case $ORIGIN in
+    ubuntu-archive) ok_k="Ubuntu 아카이브"; ok_e="Ubuntu archive" ;;
+    nvidia-repo)    ok_k="NVIDIA 레포"; ok_e="NVIDIA repo" ;;
+    "nvidia-repo?") ok_k="NVIDIA 레포(추정)"; ok_e="NVIDIA repo (guess)" ;;
+    *) ok_k=$ORIGIN; ok_e=$ORIGIN ;;
+  esac
+  if   [ $run = yes ] && [ -n "$PKGDRV" ]; then METHOD=mixed
+  elif [ $run = yes ]; then METHOD=run
+  elif [ -n "$PKGDRV" ]; then METHOD=$FAM
+  elif [ -n "$ONDISK$LOADED" ]; then METHOD=unknown
+  else METHOD=none; fi
+  case $METHOD in
+    none)    bad "NVIDIA 드라이버가 설치되어 있지 않습니다." "NVIDIA driver is not installed." ;;
+    mixed)   bad "run 파일과 패키지가 섞여 설치되어 있습니다(버전 $DRV). 한쪽 정리가 필요합니다." "run-file and package installs are mixed (version $DRV). One must be cleaned up." ;;
+    unknown) wrn "모듈은 있는데 run/패키지 흔적이 없습니다(GPU Operator 드라이버 컨테이너일 수 있음)." "Module exists but no run/package install found (maybe GPU Operator driver container)." ;;
+    run)     info "버전 $DRV / 설치 방식: run 파일" "Version $DRV / installed by: run file" ;;
+    *)       info "버전 $DRV / 설치 방식: $METHOD 패키지 / 출처: $ok_k" "Version $DRV / installed by: $METHOD packages / source: $ok_e" ;;
+  esac
+  if [ -n "$LOADED" ] && [ "$LOADED" = "$ONDISK" ] && [ "$DRV" = "$LOADED" ]; then
+    ok "버전 일치: 설치 = 디스크 모듈 = 로드된 모듈 ($LOADED) / 모듈 $KMOD / DKMS $DKMS" "Versions match: installed = on-disk module = loaded module ($LOADED) / module $KMOD / DKMS $DKMS"
+  else
+    info "모듈: $KMOD / DKMS: $DKMS / 로드됨: ${LOADED:--} / 디스크: ${ONDISK:--}" "Module: $KMOD / DKMS: $DKMS / loaded: ${LOADED:--} / on disk: ${ONDISK:--}"
+  fi
+  [ -n "$LOADED" ] && [ -n "$ONDISK" ] && [ "$LOADED" != "$ONDISK" ] && wrn "로드된 모듈($LOADED)과 디스크 모듈($ONDISK)이 다릅니다 -> 재부팅 필요 상태." "Loaded module ($LOADED) differs from on-disk module ($ONDISK) -> reboot pending."
+  [ -n "$PKGDRV" ] && [ -n "$ONDISK" ] && [ "$PKGDRV" != "$ONDISK" ] && bad "패키지($PKGDRV)와 커널 모듈($ONDISK) 버전이 다릅니다(DKMS 빌드 실패 가능: dkms status)." "Package ($PKGDRV) and kernel module ($ONDISK) versions differ (DKMS build may have failed: dkms status)."
+  [ -n "$DRV" ] && [ -z "$LOADED" ] && [ "$METHOD" != none ] && bad "드라이버는 설치돼 있는데 모듈이 로드되지 않았습니다." "Driver is installed but the module is not loaded."
+  case $ORIGIN in ppa|rpmfusion|elrepo) wrn "출처가 $ORIGIN 입니다. 업데이트는 해당 레포 방식으로 해야 합니다." "Source is $ORIGIN. Updates must follow that repo's method." ;; esac
+  if [ "$FAM" = deb ]; then held=$(apt-mark showhold 2>/dev/null | grep -i nvidia | tr '\n' ' ')
+  else held=$(t dnf -q versionlock list | grep -i nvidia | tr '\n' ' '); fi
+  n=$(wc -w <<<"$held")
+  [ "$n" -gt 0 ] && info "드라이버 hold/versionlock ${n}개 (예: $(cut -d' ' -f1-3 <<<"$held") ...) -> 업데이트 시 해제 필요" "Driver hold/versionlock: $n packages (e.g. $(cut -d' ' -f1-3 <<<"$held") ...) -> must be released to update"
+  HDR=no; [ -e "$R/lib/modules/$KREL/build/Makefile" ] && HDR=yes
+  if [ "$METHOD" = run ] || [ "$DKMS" = yes ]; then
+    if [ $HDR = no ]; then bad "현재 커널($KREL) 헤더가 없습니다. 드라이버 재빌드/업데이트가 불가합니다." "Headers for the running kernel ($KREL) are missing. Driver rebuild/update is not possible."
+    elif have gcc && have make; then ok "빌드 준비됨: 커널 헤더, gcc, make 있음" "Build ready: kernel headers, gcc, make present"
+    else bad "gcc/make가 없습니다. 드라이버 재빌드/업데이트가 불가합니다." "gcc/make missing. Driver rebuild/update is not possible."; fi
+  fi
+  if [ $SMI = 1 ]; then
+    np=$(t nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -c '[0-9]')
+    [ "$np" -gt 0 ] && wrn "GPU 작업 ${np}개 실행 중(업데이트 전 중지 필요)." "$np GPU process(es) running (stop them before updating)."
+  fi
+  kv DRIVER "$DRV"; kv METHOD "$METHOD"; kv ORIGIN "$ORIGIN"; kv KMOD "$KMOD"; kv DKMS "$DKMS"; kv HEADERS "$HDR"
+  sm "${DRV:-없음} ($METHOD, $ok_k, $KMOD)" "${DRV:-none} ($METHOD, $ok_e, $KMOD)"
+}
+
+chk_hgx() {
+  sec "HGX / Fabric Manager" "HGX / Fabric Manager"
+  local nsw=0 fab="" fm imex nscq nvlsm s bk="" be="" v u
+  have lspci && nsw=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^0680/' | wc -l)
+  [ $SMI = 1 ] && fab=$(t nvidia-smi -q | awk '/^ +Fabric *$/{f=1;next} f && /State/{sub(/.*: */,""); print; f=0}')
+  fm=$(pkgs '^nvidia-fabricmanager'); imex=$(pkgs '^nvidia-imex'); nscq=$(pkgs 'nscq'); nvlsm=$(pkgs '^nvlsm')
+  HGX=no
+  [ "$nsw" -gt 0 ] && { HGX=yes; bk="NVSwitch ${nsw}개"; be="$nsw NVSwitch"; }
+  if [ -n "$fab" ] && grep -qv 'N/A' <<<"$fab"; then HGX=yes; bk="${bk:+$bk, }GPU가 Fabric 상태 보고"; be="${be:+$be, }GPUs report Fabric state"; fi
+  [ $HGX = no ] && [ $SMI = 0 ] && [ -n "${fm// /}" ] && HGX=unknown
+  kv HGX "$HGX"
+  if [ $HGX = no ]; then
+    na
+    ok "PCIe 타입 서버입니다 (NVSwitch 없음) -> Fabric Manager 불필요, 점검 대상 아님" "PCIe-type server (no NVSwitch) -> Fabric Manager NOT needed, nothing to check"
+    [ -n "${fm// /}" ] && info "참고: 필요 없는 Fabric Manager가 설치돼 있습니다: $fm" "Note: Fabric Manager is installed although not needed: $fm"
+    sm "PCIe 타입 - Fabric Manager 불필요" "PCIe type - Fabric Manager not needed"
+    return
+  fi
+  if [ $HGX = unknown ]; then
+    wrn "드라이버가 동작하지 않아 HGX 여부를 확정하지 못했습니다(FM 패키지는 있음: $fm)." "Driver not working: cannot confirm HGX (FM package present: $fm)."
+    sm "판별 불가" "undetermined"; return
+  fi
+  info "HGX 타입 서버입니다 (근거: $bk) -> Fabric Manager 필수" "HGX-type server (basis: $be) -> Fabric Manager REQUIRED"
+  if [ -z "${fm// /}" ] && [ "$(systemctl is-active nvidia-fabricmanager 2>/dev/null)" != active ]; then
+    bad "HGX인데 Fabric Manager가 설치되어 있지 않습니다." "HGX server but Fabric Manager is not installed."
+  else
+    for v in $fm; do
+      if [ "$(upv "$v")" = "$DRV" ]; then ok "Fabric Manager 버전이 드라이버와 일치: $v" "Fabric Manager version matches driver: $v"
+      else bad "Fabric Manager($v)와 드라이버($DRV) 버전이 다릅니다." "Fabric Manager ($v) and driver ($DRV) versions differ."; fi
+    done
+    s=$(svc nvidia-fabricmanager)
+    case $s in active/enabled) ok "nvidia-fabricmanager 서비스: $s" "nvidia-fabricmanager service: $s" ;;
+               active/*) wrn "nvidia-fabricmanager 서비스가 enable되어 있지 않습니다($s)." "nvidia-fabricmanager service is not enabled ($s)." ;;
+               *) bad "nvidia-fabricmanager 서비스가 동작하지 않습니다($s)." "nvidia-fabricmanager service is not running ($s)." ;; esac
+  fi
+  if [ -n "$fab" ]; then
+    if [ "$(sort -u <<<"$fab")" = Completed ]; then ok "Fabric 상태: 전 GPU Completed" "Fabric state: all GPUs Completed"
+    else s=$(sort <<<"$fab" | uniq -c | awk '{n=$1; $1=""; printf "%s x%s ", substr($0,2), n}')
+         bad "Fabric 상태 이상: $s" "Fabric state abnormal: $s"; fi
+  fi
+  for v in $imex $nscq; do
+    if [ "$(upv "$v")" = "$DRV" ]; then ok "버전 일치: $v" "Version matches: $v"
+    else bad "$v 가 드라이버($DRV)와 버전이 다릅니다." "$v differs from driver version ($DRV)."; fi
+  done
+  [ -n "${imex// /}" ] && info "nvidia-imex 서비스: $(svc nvidia-imex)" "nvidia-imex service: $(svc nvidia-imex)"
+  if [ -n "${nvlsm// /}" ]; then
+    u=$(systemctl list-unit-files 2>/dev/null | awk '/nvlsm/{print $1; exit}')
+    info "nvlsm: $nvlsm/ 서비스: ${u:-unit 없음}${u:+ $(svc "$u")}" "nvlsm: $nvlsm/ service: ${u:-no unit}${u:+ $(svc "$u")}"
+  fi
+  if [[ $GPUNAME =~ B[23]00 ]] && [ -z "${imex// /}${nvlsm// /}" ]; then
+    wrn "Blackwell HGX인데 nvidia-imex / nvlsm 패키지가 보이지 않습니다." "Blackwell HGX but nvidia-imex / nvlsm packages not found."
+  fi
+  kv FM "$fm"
+  sm "HGX - FM $(upv "${fm%% *}")" "HGX - FM $(upv "${fm%% *}")"
+}
+
+chk_cuda() {
+  sec "CUDA" "CUDA"
+  local d link v jv list="" cfg pk maj need=0 x
+  for d in "$R"/usr/local/cuda-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    v=${d##*cuda-}
+    jv=$(sed -n '/"cuda" *:/,/}/s/.*"version" *: *"\([^"]*\)".*/\1/p' "$d/version.json" 2>/dev/null | head -1)
+    [[ $jv =~ ^[0-9]+\.[0-9]+\.[0-9][0-9]?[0-9]?$ ]] && v=$jv
+    [ -e "$d/bin/cuda-uninstaller" ] && v="$v(run)"
+    list="$list $v"
+  done
+  pk=$(pkgs '^cuda-toolkit-[0-9]+-[0-9]+$|^cuda-[0-9]+-[0-9]+$')
+  if [ -z "$list" ] && [ -z "${pk// /}" ]; then
+    na; info "CUDA 툴킷이 설치되어 있지 않습니다." "CUDA toolkit is not installed."; kv CUDA none; sm "미설치" "not installed"; return
+  fi
+  info "설치된 버전:${list:- -}${pk:+ / 패키지: $pk}" "Installed:${list:- -}${pk:+ / packages: $pk}"
+  if [ -L "$R/usr/local/cuda" ]; then
+    link=$(readlink -f "$R/usr/local/cuda")
+    if [ -d "$link" ]; then ok "/usr/local/cuda -> $link"
+    else bad "/usr/local/cuda 링크가 깨져 있습니다($link 없음)." "/usr/local/cuda symlink is broken ($link missing)."; fi
+  elif [ -d "$R/usr/local/cuda" ]; then info "/usr/local/cuda 는 링크가 아닌 실제 디렉터리입니다." "/usr/local/cuda is a real directory, not a symlink."
+  else wrn "/usr/local/cuda 링크가 없습니다(버전 디렉터리 직접 지정 필요)." "/usr/local/cuda symlink missing (version directory must be used directly)."; fi
+  cfg=$(grep -rsl -i 'cuda' "$R"/etc/profile.d "$R"/etc/environment "$R"/etc/profile "$R"/etc/bash.bashrc "$R"/etc/bashrc "$R"/root/.bashrc "$R"/root/.bash_profile "$R"/root/.profile 2>/dev/null | tr '\n' ' ')
+  if [ -n "$cfg" ]; then ok "PATH 설정 있음: $cfg" "PATH configured in: $cfg"
+  else wrn "PATH에 CUDA를 넣는 설정이 없습니다(/etc/profile.d, bashrc 등). nvcc가 바로 실행되지 않습니다." "No PATH setting for CUDA found (/etc/profile.d, bashrc ...). nvcc will not run directly."; fi
+  x=$(grep -rsl -i 'cuda' "$R"/etc/ld.so.conf.d 2>/dev/null | tr '\n' ' ')
+  [ -n "$x" ] && info "라이브러리 경로(ld.so.conf.d): $x" "Library path (ld.so.conf.d): $x"
+  have nvcc && info "현재 셸의 nvcc: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))" "nvcc in this shell: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))"
+  v=$(printf '%s\n' $list | sed 's/(run)//' | sort -V | tail -1); maj=${v%%.*}
+  case $maj in 13) need=580 ;; 12) need=525 ;; 11) need=450 ;; esac
+  [ "$need" -gt 0 ] && [ -n "$DRV" ] && [ "${DRV%%.*}" -lt "$need" ] && wrn "CUDA $v 는 드라이버 $need 이상이 필요합니다(현재 $DRV)." "CUDA $v needs driver >= $need (current $DRV)."
+  kv CUDA "$(echo $list)"; sm "$(echo $list)"
+}
+
+chk_ofed() {
+  sec "Mellanox / OFED" "Mellanox / OFED"
+  local n=0 ofed doca path d p st ib=0 act tot x
+  have lspci && n=$(lspci -n -d 15b3: 2>/dev/null | awk '$2 ~ /^02/' | wc -l)
+  if [ "$n" = 0 ] && [ ! -d "$R/sys/class/infiniband" ]; then
+    na; info "Mellanox 장치 없음 -> 점검 대상 아님" "No Mellanox device -> nothing to check"; kv OFED none; sm "장치 없음" "no device"; return
+  fi
+  have lspci && lspci -d 15b3: 2>/dev/null | grep -vi bridge | cut -d' ' -f2- | sort | uniq -c | sed 's/^ *//' | raw
+  ofed=$(t ofed_info -s | tr -d ':'); doca=$(pkgs '^(doca-host|doca-ofed|doca-all|mlnx-ofed-all)$')
+  path=$(modinfo -n mlx5_core 2>/dev/null)
+  case $path in
+    */updates/*|*/extra/*) info "드라이버: OFED/DOCA 설치됨 (${ofed:-?}) / mlx5_core $(modinfo -F version mlx5_core 2>/dev/null)" "Driver: OFED/DOCA installed (${ofed:-?}) / mlx5_core $(modinfo -F version mlx5_core 2>/dev/null)" ;;
+    */kernel/*) info "드라이버: 커널 내장(inbox) mlx5_core, OFED 미설치${ofed:+ (ofed_info: $ofed)}" "Driver: in-kernel (inbox) mlx5_core, OFED not installed${ofed:+ (ofed_info: $ofed)}" ;;
+    *) bad "mlx5_core 모듈을 찾을 수 없습니다." "mlx5_core module not found." ;;
+  esac
+  [ -n "${doca// /}" ] && info "패키지: $doca" "Packages: $doca"
+  if [ -n "$path" ]; then
+    if lsmodq mlx5_core; then ok "mlx5_core 모듈 로드됨" "mlx5_core module loaded"
+    else bad "mlx5_core 모듈이 로드되지 않았습니다." "mlx5_core module is not loaded."; fi
+  fi
+  kv OFED "${ofed:-inbox}"
+  for d in "$R"/sys/class/infiniband/*; do
+    [ -d "$d" ] || continue
+    for p in "$d"/ports/*; do
+      [ -d "$p" ] || continue
+      st=$(cut -d' ' -f2 "$p/state" 2>/dev/null); x=$(cat "$p/link_layer" 2>/dev/null)
+      [ "$x" = InfiniBand ] && ib=1
+      echo "$(basename "$d")/$(basename "$p") $(cat "$d/hca_type" 2>/dev/null) $(cat "$d/board_id" 2>/dev/null) fw=$(cat "$d/fw_ver" 2>/dev/null) $x ${st:-?} $([ "$st" = ACTIVE ] && tr -d ' ' < "$p/rate")"
+    done
+  done | sort -V > "$TMPF"
+  if [ -s "$TMPF" ]; then
+    raw < "$TMPF"
+    tot=$(wc -l < "$TMPF"); act=$(grep -c ' ACTIVE' "$TMPF")
+    if [ "$act" = 0 ]; then wrn "전 포트 DOWN (${tot}개). 케이블/스위치 연결을 확인하세요." "All $tot ports DOWN. Check cables/switch."
+    elif [ "$act" = "$tot" ]; then ok "포트 ${tot}개 전부 ACTIVE" "All $tot ports ACTIVE"
+    else ok "포트 ACTIVE ${act}개 / DOWN $((tot-act))개 (DOWN은 미연결 포트면 정상)" "Ports: $act ACTIVE / $((tot-act)) DOWN (DOWN is normal for unused ports)"; fi
+    x=$(awk '{k=$3; f[k]=f[k] " " $4} END{for (k in f) {n=split(f[k],a," "); delete s; c=0; for (i=1;i<=n;i++) if (!(a[i] in s)) {s[a[i]]=1; c++}; if (c>1) printf "%s ", k}}' "$TMPF" | sed 's/ $//')
+    if [ -n "$x" ]; then wrn "같은 NIC 모델(PSID $x)인데 펌웨어 버전이 서로 다릅니다." "Same NIC model (PSID $x) but different firmware versions."
+    else ok "NIC 펌웨어: 같은 모델끼리 버전 일치" "NIC firmware: consistent within each model"; fi
+    sm "${ofed:-inbox}, ACTIVE $act/$tot"
+  elif [ "$n" -gt 0 ]; then
+    lsmodq mlx5_ib || bad "RDMA 장치가 보이지 않습니다(mlx5_ib 미로드: linux-modules-extra 또는 OFED 확인)." "No RDMA device (mlx5_ib not loaded: check linux-modules-extra or OFED)."
+    sm "${ofed:-inbox}"
+  fi
+  [ $ib = 1 ] && ! lsmodq ib_umad && info "InfiniBand 포트가 있으나 ib_umad 모듈이 로드되지 않았습니다." "InfiniBand ports present but ib_umad module is not loaded."
+  return 0
+}
+
+chk_gds() {
+  sec "GDS (cufile)" "GDS (cufile)"
+  local cf="" def="" f mod=no own nfs gc nfsl=0 g sup
+  nfs=$(pkgs '^(nvidia-fs|nvidia-gds)')
+  { lsmodq nvidia_fs || [ -e "$R/proc/driver/nvidia-fs/version" ]; } && nfsl=1
+  for f in "$R"/usr/local/cuda/gds/cufile.json "$R"/usr/local/cuda-*/gds/cufile.json; do [ -f "$f" ] && { def=$f; break; }; done
+  if [ -f "$R/etc/cufile.json" ]; then
+    cf=$R/etc/cufile.json
+    if [ "$FAM" = deb ] && own=$(dpkg-query -S "$cf" 2>/dev/null | head -1 | cut -d: -f1) && [ -n "$own" ]; then
+      dpkg --verify "$own" 2>/dev/null | grep -q "$cf" && mod=yes
+    elif [ "$FAM" = rpm ] && rpm -qf "$cf" >/dev/null 2>&1; then
+      rpm -Vf "$cf" 2>/dev/null | grep -q "$cf" && mod=yes
+    elif [ -n "$def" ]; then cmp -s "$cf" "$def" || mod=yes
+    fi
+  elif [ -n "$def" ]; then
+    cf=$def; g=$(dirname "$(dirname "$def")")/version.json     # no baseline: compare modify time with install time
+    [ -f "$g" ] && [ $(( $(stat -c %Y "$def") - $(stat -c %Y "$g") )) -gt 86400 ] && mod=yes
+  fi
+  kv GDS "cufile_modified=$mod nvidia_fs=$nfsl"
+  if [ $mod = no ] && [ -z "${nfs// /}" ] && [ $nfsl = 0 ]; then
+    na; ok "GDS 미사용: cufile.json 수정 흔적 없음, nvidia-fs 없음 -> 점검 대상 아님" "GDS not in use: cufile.json unmodified, no nvidia-fs -> nothing to check"
+    sm "미사용" "not used"; return
+  fi
+  if [ $mod = yes ]; then
+    info "cufile.json 수정 흔적 있음: $cf" "cufile.json has been modified: $cf"
+    [ -n "$def" ] && [ "$def" != "$cf" ] && diff <(grep -v '^ *//' "$def") <(grep -v '^ *//' "$cf") 2>/dev/null | grep '^[<>]' | head -12 | raw
+  else info "cufile.json은 기본값 그대로: ${cf:--}" "cufile.json is default: ${cf:--}"; fi
+  [ -n "${nfs// /}" ] && info "패키지: $nfs" "Packages: $nfs"
+  if [ $nfsl = 1 ]; then ok "nvidia-fs 모듈 로드됨 ($(head -1 "$R/proc/driver/nvidia-fs/version" 2>/dev/null))" "nvidia-fs module loaded ($(head -1 "$R/proc/driver/nvidia-fs/version" 2>/dev/null))"
+  else wrn "nvidia-fs 모듈이 로드되지 않았습니다(GDS는 호환 모드로만 동작)." "nvidia-fs module not loaded (GDS works in compat mode only)."; fi
+  gc=$(ls "$R"/usr/local/cuda/gds/tools/gdscheck.py "$R"/usr/local/cuda-*/gds/tools/gdscheck.py 2>/dev/null | head -1)
+  if [ -n "$gc" ] && have python3; then
+    g=$(TMO=60 t python3 "$gc" -p)
+    sup=$(grep -E '^ *(NVMe|NVMeOF|SCSI|NFS|BeeGFS|WekaFS|Lustre|GPFS|IBM Spectrum Scale|DDN EXAScaler|Userspace RDMA|NVMe P2PDMA|NVMesh|ScaleFlux CSD|ScaTeFS) *:' <<<"$g" | grep -vc Unsupported)
+    grep -E ': *(Supported|Unsupported)|use_compat_mode' <<<"$g" | head -18 | raw
+    if [ "$sup" -gt 0 ]; then ok "gdscheck: 지원되는 스토리지 ${sup}종" "gdscheck: $sup storage type(s) supported"
+    elif [ $mod = yes ]; then wrn "gdscheck: 지원되는 스토리지가 없습니다(GDS 직접 경로 불가, 호환 모드로만 동작)." "gdscheck: no storage type supported (no direct path, compat mode only)."
+    else info "gdscheck: 지원되는 스토리지 없음 -> GDS는 호환 모드로만 동작(미사용이면 무관)" "gdscheck: no storage type supported -> compat mode only (irrelevant if GDS unused)"; fi
+  else info "gdscheck.py를 찾지 못해 지원 항목 확인은 건너뜁니다." "gdscheck.py not found: support matrix skipped."; fi
+  sm "cufile 수정=$mod, nvidia-fs=$([ $nfsl = 1 ] && echo 로드 || echo 없음)" "cufile modified=$mod, nvidia-fs=$([ $nfsl = 1 ] && echo loaded || echo none)"
+}
+
+chk_autoupd() {
+  sec "자동 업데이트 / 커널 고정" "Auto update / kernel pinning"
+  local un up dl f newest s on="" st_k st_e
+  if [ "$FAM" = deb ]; then
+    ap() { apt-config dump 2>/dev/null | sed -n "s/^APT::Periodic::$1 \"\(.*\)\";/\1/p" | tail -1; }
+    un=$(ap Unattended-Upgrade); up=$(ap Update-Package-Lists); dl=$(ap Download-Upgradeable-Packages)
+    for f in /etc/apt/apt.conf.d/10periodic /etc/apt/apt.conf.d/20auto-upgrades; do
+      [ -f "$f" ] && { echo "$(basename "$f"):"; grep -v '^ *//' "$f" | grep . | sed 's/^/  /'; } | raw
+    done
+    if [ "${un:-0}" = 0 ]; then ok "자동 업그레이드 꺼짐 (Unattended-Upgrade=${un:-unset})" "Automatic upgrade is OFF (Unattended-Upgrade=${un:-unset})"; st_k="꺼짐"; st_e="off"
+    else bad "자동 업그레이드가 켜져 있습니다(Unattended-Upgrade=$un). 커널/드라이버가 자동으로 바뀔 수 있습니다." "Automatic upgrade is ON (Unattended-Upgrade=$un). Kernel/driver may change by itself."; st_k="켜짐"; st_e="ON"
+         grep -sE 'nvidia|linux-' /etc/apt/apt.conf.d/50unattended-upgrades | grep -v '^ *//' | head -5 | raw; fi
+    if [ "${up:-0}" = 0 ]; then ok "패키지 목록 자동 갱신 꺼짐 (Update-Package-Lists=${up:-unset})" "Automatic package-list update is OFF (Update-Package-Lists=${up:-unset})"
+    else info "패키지 목록 자동 갱신은 켜져 있습니다(Update-Package-Lists=$up, 설치는 안 함)." "Automatic package-list update is on (Update-Package-Lists=$up, installs nothing)."; fi
+    [ "${dl:-0}" != 0 ] && wrn "업그레이드 패키지 자동 다운로드가 켜져 있습니다(Download-Upgradeable-Packages=$dl)." "Automatic download of upgrades is on (Download-Upgradeable-Packages=$dl)."
+    info "타이머: apt-daily $(svc apt-daily.timer), apt-daily-upgrade $(svc apt-daily-upgrade.timer) (위 값이 0이면 타이머가 돌아도 설치하지 않음)" "Timers: apt-daily $(svc apt-daily.timer), apt-daily-upgrade $(svc apt-daily-upgrade.timer) (with the values above at 0 the timers install nothing)"
+    s=$(apt-mark showhold 2>/dev/null | grep -E '^linux-' | tr '\n' ' ')
+    if [ -n "$s" ]; then ok "커널 hold 설정됨: $s" "Kernel packages on hold: $s"; st_k="$st_k, 커널 hold"; st_e="$st_e, kernel held"
+    else info "커널 hold 없음: 누가 apt upgrade를 치면 커널이 올라갑니다(고정하려면 apt-mark hold)." "No kernel hold: a manual apt upgrade will move the kernel (pin with apt-mark hold)."; st_k="$st_k, 커널 hold 없음"; st_e="$st_e, kernel not held"; fi
+    kv AUTOUPD "${un:-0}"
+  elif [ "$FAM" = rpm ]; then
+    for f in dnf-automatic-install.timer dnf-automatic.timer dnf-automatic-download.timer; do
+      [ "$(systemctl is-enabled "$f" 2>/dev/null)" = enabled ] && on="$on $f"
+    done
+    if [[ $on == *install* ]] || { [[ $on == *"dnf-automatic.timer"* ]] && grep -qsiE '^apply_updates *= *(yes|true|1)' /etc/dnf/automatic.conf; }; then
+      bad "dnf-automatic 자동 설치가 켜져 있습니다:$on" "dnf-automatic automatic install is ON:$on"; st_k="켜짐"; st_e="ON"
+    elif [ -n "$on" ]; then info "dnf-automatic 타이머 켜짐(설치는 안 함):$on" "dnf-automatic timer on (no install):$on"; st_k="꺼짐"; st_e="off"
+    else ok "dnf-automatic 꺼짐" "dnf-automatic is OFF"; st_k="꺼짐"; st_e="off"; fi
+    s=$(grep -shE '^ *exclude(pkgs)? *=' /etc/dnf/dnf.conf /etc/yum.conf | tr '\n' ' ')
+    [ -n "$s" ] && info "dnf exclude: $s"
+    s=$(t dnf -q versionlock list | grep -c '^kernel')
+    if [ "${s:-0}" -gt 0 ]; then ok "커널 versionlock ${s}건" "Kernel versionlock: $s entries"
+    else info "커널 versionlock 없음: 누가 dnf upgrade를 치면 커널이 올라갑니다." "No kernel versionlock: a manual dnf upgrade will move the kernel."; fi
+    kv AUTOUPD "${on:-off}"
+  else st_k="?"; st_e="?"; fi
+  newest=$(ls "$R"/boot/vmlinuz-* 2>/dev/null | sed 's/.*vmlinuz-//' | grep -v rescue | sort -V | tail -1)
+  if [ -n "$newest" ] && [ "$newest" != "$KREL" ]; then
+    if modinfo -k "$newest" nvidia >/dev/null 2>&1; then wrn "더 새 커널($newest)이 설치돼 있습니다. 재부팅 시 커널이 바뀔 수 있습니다(nvidia 모듈은 있음)." "A newer kernel ($newest) is installed. A reboot may switch kernels (nvidia module exists for it)."
+    else bad "더 새 커널($newest)이 설치돼 있는데 그 커널용 nvidia 모듈이 없습니다. 재부팅하면 GPU가 안 올라올 수 있습니다." "A newer kernel ($newest) is installed with NO nvidia module for it. GPUs may not come up after reboot."; fi
+  elif [ -n "$newest" ]; then ok "현재 커널이 설치된 커널 중 최신 (재부팅해도 커널 안 바뀜)" "Running kernel is the newest installed (a reboot will not change it)"; fi
+  sm "자동 업그레이드 $st_k" "auto upgrade $st_e"
+}
+
+chk_errors() {
+  sec "오류 이력 (최근 30일)" "Error history (last 30 days)"
+  local log="" x crit s=""
+  have journalctl && log=$(TMO=60 t journalctl -k --since "30 days ago" --no-pager -o short-iso)
+  [ -n "$log" ] || log=$(t dmesg -T)
+  [ -n "$log" ] || { na; info "커널 로그가 비어 있거나 읽지 못했습니다(root 필요)." "Kernel log empty or unreadable (root needed)."; sm "로그 없음" "no log"; return; }
+  x=$(grep 'NVRM: Xid' <<<"$log" | sed -n 's/.*Xid ([^)]*): \([0-9]*\).*/\1/p' | sort -n | uniq -c | awk '{printf "Xid %s x%s  ", $2, $1}')
+  if [ -z "$x" ]; then ok "Xid 없음" "No Xid"; s="Xid 없음"
+  else
+    crit=$(grep 'NVRM: Xid' <<<"$log" | sed -n 's/.*Xid ([^)]*): \([0-9]*\).*/\1/p' | grep -cxE '48|62|64|74|79|94|95|119|120|140')
+    if [ "$crit" -gt 0 ]; then bad "Xid 발생: $x(하드웨어성 Xid 포함)" "Xid seen: $x(includes hardware-type Xid)"
+    else wrn "Xid 발생: $x(13/31/43 등은 주로 애플리케이션 원인)" "Xid seen: $x(13/31/43 are usually application-caused)"; fi
+    grep 'NVRM: Xid' <<<"$log" | tail -3 | cut -c1-160 | raw; s=$x
+  fi
+  x=$(grep -c 'SXid' <<<"$log")
+  if [ "$x" -gt 0 ]; then wrn "NVSwitch SXid ${x}건" "NVSwitch SXid x$x"; grep 'SXid' <<<"$log" | tail -2 | cut -c1-160 | raw; fi
+  x=$(grep -ci 'fallen off the bus' <<<"$log"); [ "$x" -gt 0 ] && bad "GPU fallen off the bus ${x}건" "GPU fallen off the bus x$x"
+  x=$(grep -cE 'AER:.*(Uncorrect|Fatal)|PCIe Bus Error: severity=Uncorrect' <<<"$log")
+  if [ "$x" -gt 0 ]; then bad "PCIe AER 정정 불가 오류 ${x}건" "PCIe AER uncorrectable errors x$x"; else ok "PCIe AER 정정 불가 오류 없음" "No PCIe AER uncorrectable errors"; fi
+  x=$(grep -cE 'PCIe Bus Error: severity=Correct' <<<"$log"); [ "$x" -gt 20 ] && wrn "PCIe AER 정정 오류 ${x}건(특정 슬롯 반복 여부 확인)" "PCIe AER corrected errors x$x (check for a repeating slot)"
+  x=$(grep -ciE 'Hardware Error|Machine check' <<<"$log")
+  if [ "$x" -gt 0 ]; then wrn "Hardware Error/MCE 로그 ${x}건" "Hardware Error/MCE log lines x$x"; else ok "Hardware Error/MCE 없음" "No Hardware Error/MCE"; fi
+  sm "$s" "${s/Xid 없음/no Xid}"
+}
+
+chk_bmclog() {
+  sec "BMC 이벤트 / 센서" "BMC events / sensors"
+  local si pct sel n ab cut recent old ent
+  if ! have ipmitool || [ $ROOT = 0 ]; then na; info "ipmitool이 없거나 root가 아니어서 건너뜁니다." "ipmitool missing or not root: skipped."; sm "건너뜀" "skipped"; return; fi
+  si=$(t ipmitool sel info) || { na; info "SEL을 읽지 못했습니다." "Cannot read SEL."; sm "읽기 실패" "unreadable"; return; }
+  pct=$(awk -F': ' '/Percent Used/{print $2+0}' <<<"$si"); ent=$(awk -F': ' '/^Entries/{print $2}' <<<"$si")
+  [ "${pct:-0}" -ge 90 ] && wrn "SEL이 거의 가득 찼습니다(${pct}%)." "SEL is almost full (${pct}%)."
+  sel=$(TMO=90 t ipmitool sel elist)
+  cut=$(date -d '30 days ago' +%y%m%d)
+  local re='critical|uncorrectable|non-recoverable|fail|AC lost|Upper Non|Lower Non|Bus Fatal|PERR|SERR|IERR|Thermal Trip'
+  recent=$(awk -F'|' -v c="$cut" '{d=$2; gsub(/ /,"",d); n=split(d,a,"/"); if (n!=3) next; if (length(a[3])==4) a[3]=substr(a[3],3); k=a[3] a[1] a[2]; if (length(k)==6 && k+0 >= c+0) print}' <<<"$sel" |
+           grep -E '\| *Asserted *$' | grep -iE "$re")
+  old=$(grep -E '\| *Asserted *$' <<<"$sel" | grep -ciE "$re")
+  n=$(grep -c . <<<"$recent")
+  if [ "$n" -gt 0 ]; then
+    wrn "최근 30일 SEL 주요 이벤트 ${n}건:" "SEL critical events in the last 30 days: $n"
+    tail -5 <<<"$recent" | cut -c1-150 | raw
+  else ok "최근 30일 SEL 주요 이벤트 없음 (전체 ${ent}건 중 과거 주요 이벤트 ${old}건)" "No critical SEL events in the last 30 days ($ent entries total, $old older critical events)"; fi
+  ab=$(TMO=60 t ipmitool sdr elist | awk -F'|' '{s=$3; gsub(/ /,"",s)} s!="ok" && s!="ns" && s!="" {print $1 "(" s ")"}' | tr -s ' ' | tr '\n' ' ')
+  if [ -n "${ab// /}" ]; then bad "비정상 센서: $ab" "Abnormal sensors: $ab"; else ok "센서 전부 정상(ok)" "All sensors ok"; fi
+  sm "센서 $([ -n "${ab// /}" ] && echo 이상 || echo 정상), 최근 SEL ${n}건" "sensors $([ -n "${ab// /}" ] && echo ABNORMAL || echo ok), recent SEL $n"
+}
+
+chk_disk() {
+  sec "디스크 여유" "Disk space"
+  local m line s=""
+  for m in / /boot /boot/efi /var /usr /tmp; do
+    mountpoint -q "$m" 2>/dev/null || [ "$m" = / ] || continue
+    line=$(df -Pm "$m" 2>/dev/null | awk 'NR==2{print $5+0, $4}')
+    set -- $line
+    if   [ "${1:-0}" -ge 95 ]; then bad "$m 사용률 $1% (여유 $2 MB)" "$m is $1% used ($2 MB free)"
+    elif [ "${1:-0}" -ge 85 ]; then wrn "$m 사용률 $1% (여유 $2 MB)" "$m is $1% used ($2 MB free)"
+    elif [ "$m" = /boot ] && [ "${2:-9999}" -lt 200 ]; then wrn "/boot 여유 $2 MB(커널/initramfs 갱신 시 부족할 수 있음)" "/boot has $2 MB free (may be too small for kernel/initramfs updates)"
+    else ok "$m: $1% 사용, 여유 $2 MB" "$m: $1% used, $2 MB free"; fi
+    s="$s $m $1%"
+  done
+  sm "${s# }"
+}
+
+chk_boot() {
+  sec "부팅 / 모듈 설정" "Boot / module settings"
+  local sb s
+  if lsmodq nouveau; then bad "nouveau 모듈이 로드되어 있습니다." "nouveau module is loaded."
+  elif grep -rqs 'blacklist *nouveau' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d; then ok "nouveau 차단 설정 있음" "nouveau is blacklisted"
+  else info "nouveau는 로드되지 않았지만 blacklist 설정은 없습니다." "nouveau is not loaded, but no blacklist entry exists."; fi
+  sb=unknown; have mokutil && sb=$(mokutil --sb-state 2>/dev/null | awk '/SecureBoot/{print $2; exit}')
+  case ${sb:-unknown} in
+    enabled)  wrn "Secure Boot 켜짐: 드라이버 업데이트 시 모듈 서명(MOK)이 필요합니다." "Secure Boot is ON: driver updates need module signing (MOK)." ;;
+    disabled) ok "Secure Boot 꺼짐 (모듈 서명 불필요)" "Secure Boot is off (no module signing needed)" ;;
+    *)        info "Secure Boot 상태 확인 불가" "Secure Boot state unknown" ;;
+  esac
+  s=$(svc nvidia-persistenced)
+  case $s in active/*) ok "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;; *) info "nvidia-persistenced 서비스: $s" "nvidia-persistenced service: $s" ;; esac
+  info "cmdline: $(cut -c1-200 /proc/cmdline)"
+  kv SECUREBOOT "${sb:-unknown}"
+  sm "SecureBoot ${sb:-unknown}"
+}
+
+chk_stack() {
+  sec "컨테이너 / 스케줄러 / 모니터링" "Containers / scheduler / monitoring"
+  local v any=0 s=""
+  v=$(pkgs '^nvidia-container-toolkit$'); [ -n "${v// /}" ] && { any=1; s="container-toolkit"; info "nvidia-container-toolkit: $(upv "$v")"; }
+  if have docker; then any=1; s="$s docker"
+    v=$(grep -qs nvidia /etc/docker/daemon.json && echo yes || echo no)
+    info "docker: $(docker --version 2>/dev/null | sed 's/Docker version //; s/,.*//') / nvidia 런타임 설정: $v" "docker: $(docker --version 2>/dev/null | sed 's/Docker version //; s/,.*//') / nvidia runtime configured: $v"
+  fi
+  v=$(pkgs '^datacenter-gpu-manager(-[0-9]+-core)?$')
+  [ -n "${v// /}" ] && { any=1; s="$s DCGM"; info "DCGM: $v/ 서비스: $(svc nvidia-dcgm)" "DCGM: $v/ service: $(svc nvidia-dcgm)"; }
+  if [ "$(systemctl is-active kubelet 2>/dev/null)" = active ]; then any=1; s="$s k8s"
+    wrn "Kubernetes 노드입니다(kubelet 동작 중). 업데이트 전 drain이 필요하고, GPU Operator가 드라이버를 관리하는지 확인하세요." "Kubernetes node (kubelet running). Drain before updating and check whether GPU Operator manages the driver."; fi
+  if [ "$(systemctl is-active slurmd 2>/dev/null)" = active ]; then any=1; s="$s slurm"
+    wrn "Slurm 노드입니다(slurmd 동작 중). 업데이트 전 drain이 필요합니다." "Slurm node (slurmd running). Drain before updating."; fi
+  if [ $any = 0 ]; then na; info "해당 없음 (docker, container-toolkit, DCGM, k8s, Slurm 없음)" "None found (no docker, container-toolkit, DCGM, k8s, Slurm)"; s="-"; fi
+  sm "${s# }"
+  return 0
+}
+
+render() { # render <ko|en> : header + checklist + issue list + details
+  local l=$1 x nf=${#FK[@]} nw=${#WK[@]}
+  echo "== nvcheck $TOOLVER | $HOST | $(date '+%F %T') =="
+  if [ "$l" = ko ]; then
+    if   [ "$nf" -gt 0 ]; then echo "종합: 문제 ${nf}건, 주의 ${nw}건 -> 조치 후 업데이트 권장"
+    elif [ "$nw" -gt 0 ]; then echo "종합: 주의 ${nw}건 -> 확인 후 업데이트 가능"
+    else echo "종합: 양호 -> 업데이트 가능"; fi
+    echo; echo "[점검표]  O 정상 / ! 주의 / X 문제 / - 해당 없음"
+    printf '%s\n' "${CLK[@]}"
+    if [ $((nf + nw)) -gt 0 ]; then echo; echo "[확인할 항목]"
+      for x in "${FK[@]+"${FK[@]}"}"; do echo "  [문제] $x"; done
+      for x in "${WK[@]+"${WK[@]}"}"; do echo "  [주의] $x"; done; fi
+    echo; echo "[상세]"; cat "$KO"; printf '\n■ 요약값\n'
+  else
+    if   [ "$nf" -gt 0 ]; then echo "RESULT: $nf FAIL, $nw WARN -> fix before updating"
+    elif [ "$nw" -gt 0 ]; then echo "RESULT: $nw WARN -> review, then update is possible"
+    else echo "RESULT: GOOD -> ready to update"; fi
+    echo; echo "[CHECKLIST]  O ok / ! warning / X fail / - not applicable"
+    printf '%s\n' "${CLE[@]}"
+    if [ $((nf + nw)) -gt 0 ]; then echo; echo "[ITEMS TO REVIEW]"
+      for x in "${FE[@]+"${FE[@]}"}"; do echo "  [FAIL] $x"; done
+      for x in "${WE[@]+"${WE[@]}"}"; do echo "  [WARN] $x"; done; fi
+    echo; echo "[DETAILS]"; cat "$EN"; printf '\n--- Summary values ---\n'
+  fi
+  printf '  %s\n' "${KV[@]+"${KV[@]}"}"
+}
+
+base
+[ $ROOT = 1 ] || { WK+=("실행: root가 아니어서 일부 항목(BIOS, BMC, PCIe 링크, 커널 로그)을 건너뜁니다."); WE+=("Run: not root, some checks (BIOS, BMC, PCIe link, kernel log) are skipped."); }
+chk_system; chk_fw; chk_gpu; chk_driver; chk_hgx; chk_cuda; chk_ofed; chk_gds
+chk_autoupd; chk_errors; chk_bmclog; chk_disk; chk_boot; chk_stack
+endsec
+if [ $LK = 1 ]; then render ko; else render en; fi
+if [ $SAVE = 1 ]; then
+  file=nvcheck-$HOST-$(date +%Y%m%d-%H%M).txt
+  if [ $FORCE_EN = 1 ]; then render en > "$file"; else render ko > "$file"; fi
+  if [ $LK = 1 ]; then printf '\n저장: %s\n' "$PWD/$file"
+  elif [ $FORCE_EN = 1 ]; then printf '\nSaved: %s\n' "$PWD/$file"
+  else printf '\nSaved: %s  (the file is in Korean for reporting; open it on a PC. Use -e for an English file.)\n' "$PWD/$file"; fi
+fi
+if [ $LK = 1 ]; then echo "옵션 안내: $PROG -h"; else echo "Options/help: $PROG -h"; fi

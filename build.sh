@@ -7,11 +7,19 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PKG=hsis-tools
 VER=$(tr -d ' \n' < VERSION)
-MAINT=${MAINTAINER:-"HSIS Solution Service Team <hsis-tools@users.noreply.github.com>"}
-REPO_URL=${REPO_URL:-https://YOUR-ID.github.io/hsis-tools}
+MAINT=${MAINTAINER:-"HSIS Tools <changkyumkim@users.noreply.github.com>"}
+REPO_URL=${REPO_URL:-https://changkyumkim.github.io/hsis-tools}
 SUITE=stable; COMP=main
 
 rm -rf build public; mkdir -p build public
+
+# signing key (needed first: its public half goes inside the package)
+KEY=""
+if gpg --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec'; then
+  KEY=${GPG_KEY_ID:-$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')}
+elif [ "${ALLOW_UNSIGNED:-0}" != 1 ]; then
+  echo "ERROR: no GPG secret key found. Add the GPG_PRIVATE_KEY secret (see README)."; exit 1
+fi
 
 # 1) package ---------------------------------------------------------------
 D=build/${PKG}_${VER}_all
@@ -20,6 +28,39 @@ install -Dm644 packaging/nvcheck.1    "$D/usr/share/man/man1/nvcheck.1"
 gzip -9n "$D/usr/share/man/man1/nvcheck.1"
 install -Dm644 README.md              "$D/usr/share/doc/$PKG/README.md"
 mkdir -p "$D/DEBIAN"
+if [ -n "$KEY" ]; then
+  # the package registers this apt repository by itself on first install (only when the server can reach it)
+  mkdir -p "$D/usr/share/keyrings" "$D/usr/share/$PKG"
+  gpg --export "$KEY" > "$D/usr/share/keyrings/$PKG.gpg"
+  echo "deb [signed-by=/usr/share/keyrings/$PKG.gpg] $REPO_URL $SUITE $COMP" > "$D/usr/share/$PKG/$PKG.list"
+  cat > "$D/DEBIAN/postinst" <<'PI'
+#!/bin/bash
+set -e
+PKG=hsis-tools
+LIST=/etc/apt/sources.list.d/$PKG.list
+TPL=/usr/share/$PKG/$PKG.list
+if [ "$1" = configure ] && [ -z "$2" ] && [ -f "$TPL" ] && [ ! -e "$LIST" ]; then
+  url=$(awk '{for (i=1;i<=NF;i++) if ($i ~ /^https?:\/\//) {print $i; exit}}' "$TPL")
+  hp=${url#*://}; hp=${hp%%/*}; host=${hp%%:*}; port=${hp##*:}
+  if [ "$port" = "$hp" ]; then case $url in https*) port=443 ;; *) port=80 ;; esac; fi
+  if timeout 5 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null; then
+    cp "$TPL" "$LIST"
+    echo "$PKG: apt repository registered. Later updates: sudo apt update && sudo apt install $PKG"
+  else
+    echo "$PKG: no internet access -> apt repository NOT registered (offline install, this is fine)."
+    echo "$PKG: to register it later: sudo cp $TPL $LIST"
+  fi
+fi
+exit 0
+PI
+  cat > "$D/DEBIAN/postrm" <<'PR'
+#!/bin/sh
+set -e
+case "$1" in remove|purge) rm -f /etc/apt/sources.list.d/hsis-tools.list ;; esac
+exit 0
+PR
+  chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
+fi
 cat > "$D/DEBIAN/control" <<CTL
 Package: $PKG
 Version: $VER
@@ -56,16 +97,14 @@ done
 } > "dists/$SUITE/Release"
 
 # 3) sign ------------------------------------------------------------------
-if gpg --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec'; then
-  KEY=${GPG_KEY_ID:-$(gpg --list-secret-keys --with-colons | awk -F: '/^sec/{print $5; exit}')}
+if [ -n "$KEY" ]; then
   G=(gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE:-}" -u "$KEY")
   "${G[@]}" --clearsign -o "dists/$SUITE/InRelease"   "dists/$SUITE/Release"
   "${G[@]}" -abs        -o "dists/$SUITE/Release.gpg" "dists/$SUITE/Release"
   gpg --export "$KEY" > hsis-tools.gpg
   gpg --armor --export "$KEY" > hsis-tools.asc
   echo "signed with key $KEY"
-elif [ "${ALLOW_UNSIGNED:-0}" = 1 ]; then echo "WARNING: repository is NOT signed (local test only)"
-else echo "ERROR: no GPG secret key found. Add the GPG_PRIVATE_KEY secret (see README)."; exit 1; fi
+else echo "WARNING: repository is NOT signed and the package does not register the repo (local test only)"; fi
 
 # 4) install script + landing page -----------------------------------------
 cat > install.sh <<INS
@@ -73,7 +112,8 @@ cat > install.sh <<INS
 # Registers the HSIS tools apt repository and installs hsis-tools. Run as root.
 set -e
 URL=$REPO_URL
-curl -fsSL "\$URL/hsis-tools.gpg" -o /usr/share/keyrings/hsis-tools.gpg
+if command -v curl >/dev/null 2>&1; then curl -fsSL "\$URL/hsis-tools.gpg" -o /usr/share/keyrings/hsis-tools.gpg
+else wget -qO /usr/share/keyrings/hsis-tools.gpg "\$URL/hsis-tools.gpg"; fi
 echo "deb [signed-by=/usr/share/keyrings/hsis-tools.gpg] \$URL $SUITE $COMP" > /etc/apt/sources.list.d/hsis-tools.list
 # refresh only this repository (other package lists on the server are left untouched)
 apt-get update -o Dir::Etc::sourcelist=sources.list.d/hsis-tools.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
@@ -87,16 +127,16 @@ cat > index.html <<HTML
 pre{background:#f3f4f6;padding:.8rem;border-radius:6px;overflow-x:auto}h2{margin-top:2rem}</style>
 <h1>HSIS Tools $VER</h1>
 <p>Supermicro GPU 서버 엔지니어용 도구 모음입니다. 현재 포함: <b>nvcheck</b> (GPU 서버 점검, 읽기 전용).</p>
-<h2>설치 (Ubuntu, 인터넷 되는 서버)</h2>
-<pre>curl -fsSL $REPO_URL/install.sh | sudo sh</pre>
-<p>이후 업데이트: <code>sudo apt update &amp;&amp; sudo apt install $PKG</code></p>
-<h2>직접 등록하려면</h2>
-<pre>sudo curl -fsSL $REPO_URL/hsis-tools.gpg -o /usr/share/keyrings/hsis-tools.gpg
-echo "deb [signed-by=/usr/share/keyrings/hsis-tools.gpg] $REPO_URL $SUITE $COMP" | sudo tee /etc/apt/sources.list.d/hsis-tools.list
-sudo apt update &amp;&amp; sudo apt install $PKG</pre>
-<h2>폐쇄망 (파일로 반입)</h2>
-<p><a href="${PKG}_latest_all.deb">${PKG}_latest_all.deb</a> 를 받아서 반입 후:</p>
+<h2>설치 (Ubuntu)</h2>
+<p>deb 파일 하나만 설치하면 됩니다. 인터넷이 되는 서버에서는 설치할 때 이 레포가 자동으로 등록됩니다.</p>
+<pre>wget $REPO_URL/${PKG}_latest_all.deb
+sudo apt install ./${PKG}_latest_all.deb</pre>
+<p>이후 새 버전 받기: <code>sudo apt update &amp;&amp; sudo apt install $PKG</code></p>
+<h2>폐쇄망</h2>
+<p><a href="${PKG}_latest_all.deb">${PKG}_latest_all.deb</a> 를 받아서 반입 후 같은 방법으로 설치합니다. 인터넷이 안 되면 레포는 등록하지 않습니다.</p>
 <pre>sudo dpkg -i ${PKG}_latest_all.deb</pre>
+<h2>한 줄 설치 (curl)</h2>
+<pre>curl -fsSL $REPO_URL/install.sh | sudo sh</pre>
 <h2>사용</h2>
 <pre>sudo nvcheck        # 점검
 nvcheck -h          # 옵션 안내</pre>

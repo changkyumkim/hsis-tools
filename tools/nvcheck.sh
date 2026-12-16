@@ -6,7 +6,7 @@
 #   Report file nvcheck-<host>-<date>.txt is saved in Korean (use -e for English).
 set -u
 export LC_ALL=C
-TOOLVER=1.5.0
+TOOLVER=1.7.0
 R=${NVCHECK_ROOT:-}            # test-only path prefix (normally empty)
 SAVE=1; LK=1; FORCE_EN=0
 case "${TERM:-dumb}" in linux|vt100|vt102|vt220|dumb) LK=0 ;; esac   # consoles that cannot draw Korean
@@ -46,8 +46,9 @@ U
 }
 if [ $HELP != 0 ]; then usage; [ $HELP = 2 ] && exit 1; exit 0; fi
 ROOT=0; [ "$(id -u)" = 0 ] && ROOT=1
-KO=$(mktemp); EN=$(mktemp); PKF=$(mktemp); TMPF=$(mktemp); trap 'rm -f "$KO" "$EN" "$PKF" "$TMPF"' EXIT
-FK=(); FE=(); WK=(); WE=(); CLK=(); CLE=(); KV=(); FXK=(); FXE=()
+KO=$(mktemp); EN=$(mktemp); PKF=$(mktemp); TMPF=$(mktemp); DMF=$(mktemp); GPF=$(mktemp)
+trap 'rm -f "$KO" "$EN" "$PKF" "$TMPF" "$DMF" "$GPF"' EXIT
+FK=(); FE=(); WK=(); WE=(); CLK=(); CLE=(); KV=(); FXK=(); FXE=(); RPK=(); RPE=()
 CURK=""; CURE=""; SST=O; SSK=""; SSE=""
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -71,6 +72,33 @@ svc()  { local a e; a=$(systemctl is-active "$1" 2>/dev/null); e=$(systemctl is-
 pkgs() { awk -v re="$1" '$1 ~ re {print $1"="$2}' "$PKF" | tr '\n' ' '; }
 upv()  { local v=${1#*=}; v=${v#*:}; echo "${v%%-*}"; }
 lsmodq() { grep -q "^$1 " "$R/proc/modules" 2>/dev/null; }
+rp()   { RPK+=("$1"); RPE+=("${2:-$1}"); }      # parts to consider replacing (location + serial)
+nbus() { local b=${1,,}; b=${b#pci:}; [[ ${b%%:*} =~ ^[0-9a-f]{8}$ ]] && b=${b:4}; echo "$b"; }   # PCI address with a 4-digit domain
+gpu_ref() { # <PCI address> -> "GPU3 (0000:1b:00.0) S/N 1654..."
+  awk -F'|' -v b="$(nbus "$1")" 'index($2, b) == 1 {printf "GPU%s (%s) - S/N %s", $1, $2, ($3 == "" || $3 == "N/A" ? "?" : $3); f = 1; exit}
+                                 END {if (!f) printf "GPU (%s) - S/N ?", b}' "$GPF"; }
+vchk() { # vchk <name> <version>: a driver-style version must equal the driver; a stand-alone one (2.x) is not compared
+  local n=$1 v=$2
+  [ -n "$v" ] || return 0
+  if [ "${v%%.*}" -lt 100 ] 2>/dev/null; then
+    info "$n $v: 드라이버와 별도 버전 체계 -> 버전 비교 생략 (서비스/Fabric 상태로 판정)" "$n $v: versioned independently of the driver -> not compared (judged by service/Fabric state)"
+  elif [ "$v" = "$DRV" ]; then ok "$n 버전이 드라이버와 일치: $v" "$n version matches driver: $v"
+  else bad "$n($v)와 드라이버($DRV) 버전이 다릅니다." "$n ($v) and driver ($DRV) versions differ."; fi
+}
+umad_persist() { # is ib_umad loaded at boot? sets UMADSRC
+  local f; UMADSRC=""
+  for f in "$R"/etc/modules "$R"/etc/modules-load.d/*.conf "$R"/usr/lib/modules-load.d/*.conf "$R"/lib/modules-load.d/*.conf "$R"/etc/rdma/modules/*.conf; do
+    [ -f "$f" ] && grep -qE '^[[:space:]]*ib_umad([[:space:]]|$)' "$f" && { UMADSRC=${f#"$R"}; return 0; }
+  done
+  f=$R/etc/infiniband/openib.conf
+  if [ -f "$f" ] && grep -qE '^[[:space:]]*UMAD_LOAD=yes' "$f" && [ "$(systemctl is-enabled openibd 2>/dev/null)" = enabled ]; then
+    UMADSRC="openib.conf UMAD_LOAD=yes + openibd"; return 0
+  fi
+  if grep -rqsE '^[[:space:]]*softdep[[:space:]].*(pre|post):.*[[:space:]]ib_umad([[:space:]]|$)' "$R"/etc/modprobe.d 2>/dev/null; then
+    UMADSRC="modprobe.d softdep"; return 0
+  fi
+  return 1
+}
 
 base() {
   HOST=$(hostname -s 2>/dev/null || hostname)
@@ -88,12 +116,26 @@ base() {
     rpm -qa --qf '%{NAME} %{VERSION}-%{RELEASE}\n' 2>/dev/null | sort > "$PKF"
   fi
   SMI=0; have nvidia-smi && t nvidia-smi -L >/dev/null && SMI=1
+  SMIQ=""; [ $SMI = 1 ] && SMIQ=$(TMO=60 t nvidia-smi -q)
 }
 
 chk_system() {
   sec "시스템" "System"
-  local man prod="" ser board ce=0 ue=0 f up
+  local man prod="" ser board ce=0 ue=0 f up hn x v d lab c u sn nd=0 ns=0 dlu="" dlc=""
   BIOSV=""; BIOSD=""
+  hn=$(hostname 2>/dev/null); hn=${hn:-$HOST}
+  info "호스트네임: $hn" "Hostname: $hn"; kv HOSTNAME "$hn"
+  case $hn in
+    localhost|localhost.*|ubuntu|ubuntu-server|debian|rocky|rhel|linux)
+      wrn "호스트네임이 기본값 그대로입니다($hn)." "Hostname is still a default name ($hn)." ;;
+  esac
+  if awk -v h="$hn" -v s="${hn%%.*}" '!/^[[:space:]]*#/ {for (i = 2; i <= NF; i++) if ($i == h || $i == s) f = 1} END {exit !f}' "$R/etc/hosts" 2>/dev/null; then
+    ok "/etc/hosts에 호스트네임 등록됨" "Hostname is listed in /etc/hosts"
+  elif [ -z "$R" ] && getent hosts "$hn" >/dev/null 2>&1; then
+    ok "호스트네임이 이름 해석됨 (/etc/hosts에는 없고 DNS 등으로 해석)" "Hostname resolves (not in /etc/hosts, resolved by DNS or similar)"
+  else
+    wrn "/etc/hosts에 호스트네임($hn)이 없습니다(sudo가 느려지거나 이름 해석 경고가 날 수 있음)." "Hostname ($hn) is not in /etc/hosts (sudo may be slow or print name-resolution warnings)."
+  fi
   if have dmidecode && [ $ROOT = 1 ]; then
     d() { t dmidecode -s "$1" | grep -v '^#' | head -1; }
     man=$(d system-manufacturer); prod=$(d system-product-name); ser=$(d system-serial-number); board=$(d baseboard-product-name)
@@ -108,10 +150,50 @@ chk_system() {
   f=$(lscpu 2>/dev/null | awk -F': +' '/^Model name/{m=$2} /^Socket/{s=$2} END{print m" x"s}')
   info "CPU: $f / 메모리: $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)" "CPU: $f / Memory: $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)"
   kv OS "$OS_ID $OS_VER"; kv KERNEL "$KREL"
+  # DIMM inventory (dmidecode type 17): location|size|type|speed|vendor|serial|part number
+  : > "$DMF"
+  if have dmidecode && [ $ROOT = 1 ]; then
+    t dmidecode -t 17 | awk -F': *' '
+      function vend(m,  u) { u = toupper(m)
+        if (u ~ /SAMSUNG/ || u ~ /^(0X)?(00|80)CE/) return "Samsung"
+        if (u ~ /HYNIX/   || u ~ /^(0X)?(00|80)AD/) return "SK Hynix"
+        if (u ~ /MICRON/  || u ~ /^(0X)?(00|80)2C/) return "Micron"
+        return (m == "" ? "?" : m) }
+      function gb(s) { if (s ~ /MB$/) return sprintf("%d GB", (s + 0) / 1024); return s }
+      function flush() { if (!inb) return; slots++
+        if (size != "" && size !~ /No Module|Not Installed|Unknown|^0/) printf "%s|%s|%s|%s|%s|%s|%s\n", loc, gb(size), type, speed, vend(mfr), sn, pn
+        inb = 0 }
+      /^Memory Device/ { flush(); inb = 1; loc = ""; size = ""; type = ""; speed = ""; mfr = ""; sn = ""; pn = ""; next }
+      /^Handle /       { flush(); next }
+      inb { k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k); v = $2; gsub(/[ \t]+$/, "", v)
+        if (k == "Size") size = v; else if (k == "Locator") loc = v; else if (k == "Type") type = v
+        else if (k == "Speed") speed = v; else if (k == "Manufacturer") mfr = v
+        else if (k == "Serial Number") sn = v; else if (k == "Part Number") pn = v }
+      END { flush(); print "SLOTS|" slots + 0 }' > "$DMF"
+    ns=$(sed -n 's/^SLOTS|//p' "$DMF"); sed -i '/^SLOTS|/d' "$DMF"; nd=$(grep -c . "$DMF")
+    if [ "${ns:-0}" -gt 0 ]; then
+      x=$(awk -F'|' '{c[$2 " " $3 " " $4]++} END {for (k in c) printf "%s x%d, ", k, c[k]}' "$DMF"); x=${x%, }
+      v=$(awk -F'|' '{c[$5]++} END {for (k in c) printf "%s x%d, ", k, c[k]}' "$DMF"); v=${v%, }
+      info "DIMM: ${nd}개 장착 / 슬롯 ${ns}개 - ${x:-없음} / 제조사: ${v:--}" "DIMM: $nd installed / $ns slots - ${x:-none} / vendor: ${v:--}"
+      [ "$(cut -d'|' -f2 "$DMF" | sort -u | grep -c .)" -gt 1 ] && wrn "DIMM 용량이 섞여 있습니다: $(cut -d'|' -f2 "$DMF" | sort | uniq -c | awk '{printf "%s %s x%s  ", $2, $3, $1}')" "Mixed DIMM sizes: $(cut -d'|' -f2 "$DMF" | sort | uniq -c | awk '{printf "%s %s x%s  ", $2, $3, $1}')"
+      [ "$(cut -d'|' -f4 "$DMF" | sort -u | grep -c .)" -gt 1 ] && wrn "DIMM 속도가 섞여 있습니다: $(cut -d'|' -f4 "$DMF" | sort | uniq -c | awk '{n=$1; $1=""; printf "%s x%s  ", substr($0,2), n}')" "Mixed DIMM speeds: $(cut -d'|' -f4 "$DMF" | sort | uniq -c | awk '{n=$1; $1=""; printf "%s x%s  ", substr($0,2), n}')"
+      [ "$(cut -d'|' -f5 "$DMF" | sort -u | grep -c .)" -gt 1 ] && info "DIMM 제조사가 섞여 있습니다: $v (용량과 속도가 같으면 동작에는 지장 없음)" "Mixed DIMM vendors: $v (no functional issue when size and speed are the same)"
+      kv DIMM_COUNT "$nd/$ns"
+    fi
+  fi
   for f in "$R"/sys/devices/system/edac/mc/mc*/ce_count; do [ -r "$f" ] && ce=$((ce + $(cat "$f"))); done
   for f in "$R"/sys/devices/system/edac/mc/mc*/ue_count; do [ -r "$f" ] && ue=$((ue + $(cat "$f"))); done
-  [ "$ue" -gt 0 ] && bad "메모리 UE(정정 불가) ${ue}건 (EDAC)" "Memory UE (uncorrectable) x$ue (EDAC)"
-  [ "$ce" -gt 0 ] && wrn "메모리 CE(정정됨) ${ce}건 (EDAC)" "Memory CE (corrected) x$ce (EDAC)"
+  for d in "$R"/sys/devices/system/edac/mc/mc*/dimm*; do
+    [ -r "$d/dimm_ue_count" ] || continue
+    u=$(cat "$d/dimm_ue_count" 2>/dev/null); c=$(cat "$d/dimm_ce_count" 2>/dev/null); lab=$(cat "$d/dimm_label" 2>/dev/null)
+    [ "${u:-0}" -gt 0 ] || [ "${c:-0}" -gt 0 ] || continue
+    sn=$(awk -F'|' -v l="$lab" 'BEGIN {l = toupper(l); gsub(/[ _-]/, "", l)} {k = toupper($1); gsub(/[ _-]/, "", k); if (k == l) {print $6; exit}}' "$DMF")
+    [ "${u:-0}" -gt 0 ] && dlu="$dlu ${lab:-?}(x$u)"
+    [ "${c:-0}" -gt 0 ] && dlc="$dlc ${lab:-?}(x$c)"
+    [ "${u:-0}" -gt 0 ] && rp "DIMM ${lab:-?} - S/N ${sn:-?} (정정 불가 메모리 오류 ${u}건)" "DIMM ${lab:-?} - S/N ${sn:-?} (uncorrectable memory errors x$u)"
+  done
+  [ "$ue" -gt 0 ] && bad "메모리 UE(정정 불가) ${ue}건 (EDAC)${dlu:+ - 위치:$dlu}" "Memory UE (uncorrectable) x$ue (EDAC)${dlu:+ - location:$dlu}"
+  [ "$ce" -gt 0 ] && wrn "메모리 CE(정정됨) ${ce}건 (EDAC)${dlc:+ - 위치:$dlc}" "Memory CE (corrected) x$ce (EDAC)${dlc:+ - location:$dlc}"
   [ "$ue$ce" = 00 ] && ok "메모리 ECC 오류 없음 (EDAC)" "No memory ECC errors (EDAC)"
   sm "${prod:-?}, $OS_ID $OS_VER, $KREL"
 }
@@ -135,10 +217,63 @@ chk_fw() {
   sm "BIOS ${BIOSV:-?} / BMC ${rev:-?}"
 }
 
+chk_psu() {
+  sec "전원 공급 장치 (PSU)" "Power supplies (PSU)"
+  local dm="" sdr="" n=0 slots=0 empty=0 nfail=0 i=0 loc name sn pn st pw num live present failed s_k s_e
+  have dmidecode && [ $ROOT = 1 ] && dm=$(t dmidecode -t 39)
+  have ipmitool && [ $ROOT = 1 ] && sdr=$(TMO=60 t ipmitool sdr type "Power Supply" | grep -iE '^ *(ps|psu|pws|power supply) *[0-9]* *status')
+  : > "$TMPF"
+  if grep -q '^System Power Supply' <<<"$dm"; then
+    awk -F': *' '
+      function flush() { if (inb) printf "%s|%s|%s|%s|%s|%s\n", loc, name, sn, pn, st, pw; inb = 0 }
+      /^System Power Supply/ { flush(); inb = 1; loc = ""; name = ""; sn = ""; pn = ""; st = ""; pw = ""; next }
+      /^Handle /             { flush(); next }
+      inb { k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k); v = $2; gsub(/[ \t]+$/, "", v); if (v ~ /To Be Filled|Not Specified|^Unknown$/) v = ""
+        if (k == "Location") loc = v; else if (k == "Name") name = v; else if (k == "Serial Number") sn = v
+        else if (k == "Model Part Number") pn = v; else if (k == "Status") st = v; else if (k == "Max Power Capacity") pw = v }
+      END { flush() }' <<<"$dm" > "$TMPF"
+  elif [ -n "$sdr" ]; then
+    awk -F'|' '{n = $1; gsub(/^ +| +$/, "", n); sub(/ *[Ss]tatus$/, "", n); printf "%s|||||\n", n}' <<<"$sdr" > "$TMPF"
+  fi
+  if [ ! -s "$TMPF" ]; then
+    na; info "PSU 정보를 읽지 못했습니다(root 권한과 dmidecode 또는 ipmitool 필요)." "Cannot read PSU info (needs root and dmidecode or ipmitool)."
+    sm "확인 불가" "unknown"; return
+  fi
+  info "PSU별 (위치 / 모델 / 용량 / S/N / 상태):" "Per PSU (location / model / capacity / S/N / state):"
+  while IFS='|' read -r loc name sn pn st pw; do
+    i=$((i + 1)); slots=$((slots + 1))
+    num=$(grep -oE '[0-9]+' <<<"$loc" | head -1); num=${num:-$i}
+    live=$(awk -F'|' -v n="$num" '{nm = $1; if (match(nm, /[0-9]+/) && substr(nm, RSTART, RLENGTH) + 0 == n + 0) {s = $5; gsub(/^ +| +$/, "", s); print (s == "" ? "-" : s); exit}}' <<<"$sdr")
+    present=1; [[ $st == *"Not Present"* ]] && present=0
+    [ -z "$st" ] && [ -n "$live" ] && [[ ${live,,} != *"presence detected"* ]] && present=0
+    [[ ${live,,} == *"presence detected"* ]] && present=1
+    failed=0; [[ $st =~ Critical|Non-recoverable ]] && failed=1
+    grep -qiE 'failure detected|predictive failure|ac lost|input lost|config error' <<<"$live" && failed=1
+    if [ $present = 0 ]; then
+      empty=$((empty + 1))
+      out "$(printf '         %-8s (빈 슬롯)' "${loc:-PSU$i}")" "$(printf '         %-8s (empty slot)' "${loc:-PSU$i}")"
+      continue
+    fi
+    n=$((n + 1)); name=${name:-${pn:--}}
+    if [ $failed = 1 ]; then
+      nfail=$((nfail + 1)); s_k="장애 (${live:-$st})"; s_e="FAILED (${live:-$st})"
+      rp "PSU ${loc:-$i} ($name) - S/N ${sn:-?} (전원 장애: ${live:-$st})" "PSU ${loc:-$i} ($name) - S/N ${sn:-?} (power supply fault: ${live:-$st})"
+    else s_k="정상"; s_e="OK"; fi
+    out "$(printf '         %-8s %-18s %-8s S/N %-18s %s' "${loc:-PSU$i}" "$name" "${pw:--}" "${sn:-?}" "$s_k")" "$(printf '         %-8s %-18s %-8s S/N %-18s %s' "${loc:-PSU$i}" "$name" "${pw:--}" "${sn:-?}" "$s_e")"
+  done < "$TMPF"
+  if [ $nfail -gt 0 ]; then bad "PSU ${nfail}개 장애 (장착 ${n}개 / 슬롯 ${slots}개)" "$nfail PSU(s) FAILED ($n installed / $slots slots)"
+  else ok "PSU ${n}개 정상 (슬롯 ${slots}개, 빈 슬롯 ${empty}개)" "$n PSU(s) OK ($slots slots, $empty empty)"; fi
+  [ -z "$sdr" ] && info "ipmitool로 현재 상태를 읽지 못해 부팅 시점 정보(dmidecode)만 반영했습니다." "Live state not available from ipmitool: only boot-time data (dmidecode) is shown."
+  kv PSU_COUNT "$n/$slots"
+  sm "장착 ${n}개 / 슬롯 ${slots}개$([ $nfail -gt 0 ] && echo ", 장애 ${nfail}개")" "$n installed / $slots slots$([ $nfail -gt 0 ] && echo ", $nfail FAILED")"
+}
+
 chk_gpu() {
   sec "GPU" "GPU"
-  local npci nsmi=0 q line dev cap sta x
-  NGPU=0; GPUNAME=""
+  local npci nsmi=0 q line dev cap sta x y p i bus sn cur tl tls tlm cs cm mem em ep thr su name st dk de
+  local tb_k="" tb_e="" tw_k="" tw_e="" cmin="" cmax="" mmin="" lim=""
+  local -a all_k=() all_e=()
+  NGPU=0; GPUNAME=""; : > "$GPF"
   if have lspci; then npci=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^030[02]/' | wc -l)
   else npci=-1; info "lspci(pciutils)가 없어 장치 수/링크 확인을 건너뜁니다." "lspci (pciutils) not installed: device count/link check skipped."; fi
   if [ $SMI = 1 ]; then
@@ -155,17 +290,128 @@ chk_gpu() {
       if [ "$npci" = "$nsmi" ]; then ok "인식: PCI ${npci}개 = nvidia-smi ${nsmi}개" "Detected: PCI $npci = nvidia-smi $nsmi"
       else bad "인식 불일치: PCI ${npci}개 / nvidia-smi ${nsmi}개 (GPU 누락 또는 드라이버 미인식)" "Count mismatch: PCI $npci / nvidia-smi $nsmi (GPU missing or not bound to driver)"; fi
     fi
-    x=$(awk -F', ' '$4+0 >= 85 {printf "GPU%s %sC ", $1, $4}' <<<"$q")
-    [ -n "$x" ] && wrn "온도 85C 이상: $x" "Temperature >= 85C: $x"
+    # per-GPU record from "nvidia-smi -q":
+    #   index|pci|serial|temp|t.limit margin|slowdown margin|max-operating margin|slowdown C|max-operating C|memory temp|ecc mode|ecc pending|sram threshold|sram uncorrectable|name
+    awk -F': *' '
+      function val(s) { sub(/ *C$/, "", s); return (s ~ /^-?[0-9]+$/) ? s : "" }
+      function flush() { if (n >= 0) printf "%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n", n, bus, sn, cur, tl, tls, tlm, cs, cm, mem, em, ep, thr, su, name }
+      BEGIN { n = -1 }
+      /^GPU [0-9A-Fa-f]+:[0-9A-Fa-f]+:[0-9A-Fa-f]+\.[0-9A-Fa-f]/ { flush(); n++; bus = tolower($0); sub(/^gpu /, "", bus); sub(/[ \t]+$/, "", bus)
+        split(bus, a, ":"); if (length(a[1]) == 8) bus = substr(bus, 5)
+        sn = ""; cur = ""; tl = ""; tls = ""; tlm = ""; cs = ""; cm = ""; mem = ""; em = ""; ep = ""; thr = ""; name = ""; su = 0; grp = ""; next }
+      n < 0 { next }
+      { k = $1; gsub(/^[ \t]+|[ \t]+$/, "", k); v = $2; gsub(/[ \t]+$/, "", v) }
+      k == "Product Name"  { name = v; next }
+      k == "Serial Number" { sn = v; next }
+      k == "GPU Current Temp"               { cur = val(v); next }
+      k == "GPU T.Limit Temp"               { tl  = val(v); next }
+      k == "GPU Slowdown T.Limit Temp"      { tls = val(v); next }
+      k == "GPU Max Operating T.Limit Temp" { tlm = val(v); next }
+      k == "GPU Slowdown Temp"              { cs  = val(v); next }
+      k == "GPU Max Operating Temp"         { cm  = val(v); next }
+      k == "Memory Current Temp"            { mem = val(v); next }
+      toupper(k) == "ECC MODE" { grp = "mode"; next }
+      grp == "mode" && k == "Current" { em = v; next }
+      grp == "mode" && k == "Pending" { ep = v; grp = ""; next }
+      k == "ECC Errors" { grp = "ecc"; next }
+      (grp == "ecc" || grp == "vol") && k == "Aggregate" { grp = "agg"; next }
+      grp == "ecc" && k == "Volatile" { grp = "vol"; next }
+      grp == "agg" && k ~ /^SRAM Uncorrectable/ { if (v ~ /^[0-9]+$/ && v != "18446744073709551615") su += v; next }
+      k == "SRAM Threshold Exceeded" { thr = v; grp = ""; next }
+      END { flush() }' <<<"$SMIQ" > "$GPF"
+    # temperature: judged by the margin each GPU reports (T.Limit); else by its own limits in C; else 85/95 C
+    # shellcheck disable=SC2034
+    while IFS='|' read -r i bus sn cur tl tls tlm cs cm mem em ep thr su name; do
+      st=O
+      if [ -n "$tl" ]; then
+        [ "$tl" -le "${tlm:-0}" ] && st='!'
+        [ -n "$tls" ] && [ "$tl" -le "$tls" ] && st=X
+        dk="GPU$i ${cur:-?}C (여유 ${tl}C${mem:+, 메모리 ${mem}C})"; de="GPU$i ${cur:-?}C (margin ${tl}C${mem:+, memory ${mem}C})"
+        { [ -z "$mmin" ] || [ "$tl" -lt "$mmin" ]; } && mmin=$tl
+        [ -n "$cur" ] && [ -z "$lim" ] && lim=$((cur + tl - ${tlm:-0}))
+      elif [ -n "$cur" ] && [ -n "$cs$cm" ]; then
+        [ -n "$cm" ] && [ "$cur" -ge "$cm" ] && st='!'
+        [ -n "$cs" ] && [ "$cur" -ge "$cs" ] && st=X
+        dk="GPU$i ${cur}C (한계 ${cm:-$cs}C${mem:+, 메모리 ${mem}C})"; de="GPU$i ${cur}C (limit ${cm:-$cs}C${mem:+, memory ${mem}C})"
+      elif [ -n "$cur" ]; then
+        [ "$cur" -ge 85 ] && st='!'
+        [ "$cur" -ge 95 ] && st=X
+        dk="GPU$i ${cur}C"; de=$dk
+      else continue; fi
+      if [ -n "$cur" ]; then
+        { [ -z "$cmin" ] || [ "$cur" -lt "$cmin" ]; } && cmin=$cur
+        { [ -z "$cmax" ] || [ "$cur" -gt "$cmax" ]; } && cmax=$cur
+      fi
+      case $st in X) tb_k="$tb_k$dk  "; tb_e="$tb_e$de  " ;; '!') tw_k="$tw_k$dk  "; tw_e="$tw_e$de  " ;; esac
+      all_k+=("$dk"); all_e+=("$de")
+    done < "$GPF"
+    if [ ${#all_k[@]} -gt 0 ]; then
+      [ -n "$tb_k" ] && bad "GPU 온도가 감속(slowdown) 한계를 넘었습니다: ${tb_k}-> 냉각 확인" "GPU temperature is past the slowdown limit: ${tb_e}-> check cooling"
+      [ -n "$tw_k" ] && wrn "GPU 온도가 최대 운용 한계에 도달했습니다: ${tw_k}" "GPU temperature has reached the max operating limit: ${tw_e}"
+      if [ -z "$tb_k$tw_k" ]; then
+        if [ -n "$mmin" ]; then ok "GPU 온도 정상: 현재 ${cmin:-?}~${cmax:-?}C, 한계까지 여유 최소 ${mmin}C${lim:+ (한계 약 ${lim}C)}" "GPU temperature OK: now ${cmin:-?}-${cmax:-?}C, smallest margin to the limit ${mmin}C${lim:+ (limit about ${lim}C)}"
+        else ok "GPU 온도 정상: 현재 ${cmin}~${cmax}C" "GPU temperature OK: now ${cmin}-${cmax}C"; fi
+      fi
+      for ((p = 0; p < ${#all_k[@]}; p += 3)); do
+        out "         $(printf '%s   ' "${all_k[@]:p:3}")" "         $(printf '%s   ' "${all_e[@]:p:3}")"
+      done
+    else
+      x=$(awk -F', ' '$4+0 >= 85 {printf "GPU%s %sC ", $1, $4}' <<<"$q")
+      [ -n "$x" ] && wrn "온도 85C 이상: $x" "Temperature >= 85C: $x"
+    fi
+    # throttling (clock slowdown) and power limit
+    y=""
+    for p in clocks_event_reasons clocks_throttle_reasons; do
+      y=$(t nvidia-smi --query-gpu=index,$p.hw_slowdown,$p.hw_thermal_slowdown,$p.hw_power_brake_slowdown,$p.sw_thermal_slowdown,$p.sw_power_cap --format=csv,noheader) || y=""
+      grep -qiE 'not a valid|invalid|error' <<<"$y" && y=""
+      [ -n "$y" ] && break
+    done
+    if [ -n "$y" ]; then
+      x=$(awk -F', *' '{s = ""; if ($2 == "Active") s = s "hw_slowdown,"; if ($3 == "Active") s = s "hw_thermal_slowdown,"; if ($4 == "Active") s = s "hw_power_brake,"; if ($5 == "Active") s = s "sw_thermal_slowdown,"
+                        if (s != "") {sub(/,$/, "", s); printf "GPU%s(%s) ", $1, s}}' <<<"$y")
+      if [ -n "$x" ]; then bad "스로틀(강제 감속) 동작 중: $x-> 냉각/전원 확인" "Throttling (forced slowdown) is ACTIVE: $x-> check cooling/power"
+      else ok "스로틀(강제 감속) 없음" "No throttling (forced slowdown)"; fi
+      x=$(awk -F', *' '$6 == "Active" {printf "GPU%s ", $1}' <<<"$y")
+      [ -n "$x" ] && info "소프트웨어 전력 상한 동작 중: $x(부하 중에는 정상일 수 있음)" "Software power cap active: $x(can be normal under load)"
+    fi
+    y=$(t nvidia-smi --query-gpu=index,power.limit,power.default_limit --format=csv,noheader,nounits)
+    x=$(awk -F', *' '$2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $2 + 1 < $3 {printf "GPU%s(%d/%dW) ", $1, $2, $3}' <<<"$y")
+    [ -n "$x" ] && wrn "전력 제한이 기본값보다 낮게 걸려 있습니다(현재/기본): $x" "Power limit is set below the default (current/default): $x"
     grep -q ', Disabled, ' <<<"$q" && info "persistence mode가 꺼진 GPU가 있습니다(nvidia-persistenced 확인)." "Persistence mode is off on some GPUs (check nvidia-persistenced)."
-    if awk -F', ' '$6 ~ /^[0-9]+$/ && $6 > 0 {f=1} END{exit !f}' <<<"$q"; then
-      bad "정정 불가 ECC 오류 누적이 있는 GPU가 있습니다(nvidia-smi -q 확인)." "Some GPUs have uncorrectable ECC errors (see nvidia-smi -q)."
+    # ECC
+    x=$(awk -F', ' '$6 ~ /^[0-9]+$/ && $6 != "18446744073709551615" && $6 + 0 > 0 {printf "GPU%s(x%s) ", $1, $6}' <<<"$q")
+    if [ -n "$x" ]; then bad "정정 불가 ECC 오류 누적이 있는 GPU: $x(nvidia-smi -q 확인)" "GPUs with uncorrectable ECC errors: $x(see nvidia-smi -q)"
     else ok "GPU ECC 정정 불가 오류 없음" "No uncorrectable GPU ECC errors"; fi
+    x=$(awk -F', ' '$6 == "18446744073709551615" {printf "GPU%s ", $1}' <<<"$q")
+    [ -n "$x" ] && info "ECC 카운터가 2^64-1로 표시되는 GPU: $x(유효한 값이 아니라 판정에서 제외)" "ECC counter reads 2^64-1 on: $x(not a valid value, excluded from the verdict)"
+    x=""
+    # shellcheck disable=SC2034
+    while IFS='|' read -r i bus sn cur tl tls tlm cs cm mem em ep thr su name; do
+      [ "$thr" = Yes ] || continue
+      x="${x}GPU$i "
+      rp "GPU$i ($bus) - S/N ${sn:-?} (SRAM 오류 임계치 초과)" "GPU$i ($bus) - S/N ${sn:-?} (SRAM error threshold exceeded)"
+    done < "$GPF"
+    [ -n "$x" ] && bad "SRAM 오류 임계치 초과(SRAM Threshold Exceeded): $x-> RMA 검토" "SRAM error threshold exceeded: $x-> consider RMA"
+    x=$(awk -F'|' '$11 == "Disabled" {printf "GPU%s ", $1}' "$GPF")
+    [ -n "$x" ] && wrn "ECC가 꺼져 있는 GPU: $x" "ECC is disabled on: $x"
+    x=$(awk -F'|' '$11 != "" && $12 != "" && $11 != "N/A" && $12 != "N/A" && $11 != $12 {printf "GPU%s(%s->%s) ", $1, $11, $12}' "$GPF")
+    [ -n "$x" ] && wrn "ECC 모드 변경이 대기 중입니다(재부팅 후 적용): $x" "An ECC mode change is pending (applied after reboot): $x"
     q=$(t nvidia-smi --query-remapped-rows=gpu_bus_id,remapped_rows.uncorrectable,remapped_rows.pending,remapped_rows.failure --format=csv,noheader)
     if [ -n "$q" ]; then
-      x=$(grep -i ', *yes' <<<"$q" | awk -F', ' '{print $1}' | tr '\n' ' ')
-      [ -n "$x" ] && bad "row remapping 대기/실패 GPU: $x(대기는 재부팅, 실패는 RMA 검토)" "Row remapping pending/failed on: $x(pending: reboot, failed: consider RMA)"
-      awk -F', ' '$2+0 > 0 {f=1} END{exit !f}' <<<"$q" && wrn "정정 불가 오류로 remap된 row가 있는 GPU가 있습니다." "Some GPUs have rows remapped due to uncorrectable errors."
+      x=""
+      for dev in $(awk -F', *' 'tolower($4) ~ /yes/ {print $1}' <<<"$q"); do
+        y=$(gpu_ref "$dev"); x="$x${y%% *} "
+        rp "$y (row remapping 실패)" "$y (row remapping failure)"
+      done
+      [ -n "$x" ] && bad "row remapping 실패 GPU: $x-> RMA 검토" "Row remapping FAILED on: $x-> consider RMA"
+      x=""
+      for dev in $(awk -F', *' 'tolower($3) ~ /yes/ {print $1}' <<<"$q"); do y=$(gpu_ref "$dev"); x="$x${y%% *} "; done
+      [ -n "$x" ] && wrn "row remapping 대기 GPU: $x-> GPU 리셋 또는 재부팅 후 적용" "Row remapping pending on: $x-> applied after a GPU reset or reboot"
+      awk -F', *' '$2+0 > 0 {f=1} END{exit !f}' <<<"$q" && wrn "정정 불가 오류로 remap된 row가 있는 GPU가 있습니다." "Some GPUs have rows remapped due to uncorrectable errors."
+    fi
+    if awk -F'|' '$3 != "" && $3 != "N/A" {f = 1} END {exit !f}' "$GPF"; then
+      info "GPU 시리얼 (번호 / PCI 주소 / S/N):" "GPU serials (index / PCI address / S/N):"
+      awk -F'|' '{printf "GPU%-2s %s  %s\n", $1, $2, ($3 == "" ? "N/A" : $3)}' "$GPF" | raw
     fi
   else
     [ "$npci" -gt 0 ] && bad "GPU ${npci}개가 PCI에는 보이지만 nvidia-smi가 동작하지 않습니다(드라이버 미설치/미로드)." "$npci GPU(s) visible on PCI but nvidia-smi does not work (driver missing/not loaded)."
@@ -277,6 +523,12 @@ chk_driver() {
   [ -n "$LOADED" ] && [ -n "$ONDISK" ] && [ "$LOADED" != "$ONDISK" ] && wrn "로드된 모듈($LOADED)과 디스크 모듈($ONDISK)이 다릅니다 -> 재부팅 필요 상태." "Loaded module ($LOADED) differs from on-disk module ($ONDISK) -> reboot pending."
   [ -n "$PKGDRV" ] && [ -n "$ONDISK" ] && [ "$PKGDRV" != "$ONDISK" ] && bad "패키지($PKGDRV)와 커널 모듈($ONDISK) 버전이 다릅니다(DKMS 빌드 실패 가능: dkms status)." "Package ($PKGDRV) and kernel module ($ONDISK) versions differ (DKMS build may have failed: dkms status)."
   [ -n "$DRV" ] && [ -z "$LOADED" ] && [ "$METHOD" != none ] && bad "드라이버는 설치돼 있는데 모듈이 로드되지 않았습니다." "Driver is installed but the module is not loaded."
+  if [[ $GPUNAME =~ B[23]00|Blackwell ]]; then
+    if [ "$KMOD" = open ]; then ok "Blackwell GPU: open 커널 모듈 사용 중 (Blackwell은 open 모듈 필수)" "Blackwell GPU: open kernel modules in use (required on Blackwell)"
+    elif [ "$KMOD" = proprietary ]; then bad "Blackwell GPU는 open 커널 모듈이 필수인데 proprietary 모듈이 설치돼 있습니다." "Blackwell GPUs require the open kernel modules, but the proprietary modules are installed."; fi
+  elif [ $SMI = 0 ] && [ "$KMOD" = proprietary ] && t dmesg | grep -qi 'requires use of the NVIDIA open kernel modules'; then
+    bad "이 GPU는 open 커널 모듈이 필요합니다(커널 로그에 표시됨). 지금은 proprietary 모듈이 설치돼 있습니다." "This GPU requires the open kernel modules (reported in the kernel log), but the proprietary modules are installed."
+  fi
   case $ORIGIN in ppa|rpmfusion|elrepo) wrn "출처가 $ORIGIN 입니다. 업데이트는 해당 레포 방식으로 해야 합니다." "Source is $ORIGIN. Updates must follow that repo's method." ;; esac
   if [ "$FAM" = deb ]; then held=$(apt-mark showhold 2>/dev/null | grep -i nvidia | tr '\n' ' ')
   else held=$(t dnf -q versionlock list | grep -i nvidia | tr '\n' ' '); fi
@@ -299,10 +551,10 @@ chk_driver() {
 
 chk_hgx() {
   sec "HGX / Fabric Manager" "HGX / Fabric Manager"
-  local nsw=0 fab="" fm imex nscq nvlsm s bk="" be="" v
+  local nsw=0 fab="" fm imex nscq nvlsm nvsdm s bk="" be="" v fmv=""
   have lspci && nsw=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^0680/' | wc -l)
-  [ $SMI = 1 ] && fab=$(t nvidia-smi -q | awk '/^ +Fabric *$/{f=1;next} f && /State/{sub(/.*: */,""); print; f=0}')
-  fm=$(pkgs '^nvidia-fabricmanager'); imex=$(pkgs '^nvidia-imex'); nscq=$(pkgs 'nscq'); nvlsm=$(pkgs '^nvlsm')
+  [ $SMI = 1 ] && fab=$(awk '/^ +Fabric *$/{f=1;next} f && /State/{sub(/.*: */,""); print; f=0}' <<<"$SMIQ")
+  fm=$(pkgs '^nvidia-fabricmanager'); imex=$(pkgs '^nvidia-imex'); nscq=$(pkgs 'nscq'); nvlsm=$(pkgs '^nvlsm'); nvsdm=$(pkgs 'nvsdm')
   HGX=no
   [ "$nsw" -gt 0 ] && { HGX=yes; bk="NVSwitch ${nsw}개"; be="$nsw NVSwitch"; }
   if [ -n "$fab" ] && grep -qv 'N/A' <<<"$fab"; then HGX=yes; bk="${bk:+$bk, }GPU가 Fabric 상태 보고"; be="${be:+$be, }GPUs report Fabric state"; fi
@@ -320,39 +572,49 @@ chk_hgx() {
     sm "판별 불가" "undetermined"; return
   fi
   info "HGX 타입 서버입니다 (근거: $bk) -> Fabric Manager 필수" "HGX-type server (basis: $be) -> Fabric Manager REQUIRED"
-  if [ -z "${fm// /}" ] && [ "$(systemctl is-active nvidia-fabricmanager 2>/dev/null)" != active ]; then
+  [ -n "${fm// /}" ] && fmv=$(upv "${fm%% *}")
+  [ -z "$fmv" ] && have nv-fabricmanager && fmv=$(t nv-fabricmanager -v | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | head -1)
+  if [ -z "$fmv" ] && [ "$(systemctl is-active nvidia-fabricmanager 2>/dev/null)" != active ]; then
     bad "HGX인데 Fabric Manager가 설치되어 있지 않습니다." "HGX server but Fabric Manager is not installed."
   else
-    for v in $fm; do
-      if [ "$(upv "$v")" = "$DRV" ]; then ok "Fabric Manager 버전이 드라이버와 일치: $v" "Fabric Manager version matches driver: $v"
-      else bad "Fabric Manager($v)와 드라이버($DRV) 버전이 다릅니다." "Fabric Manager ($v) and driver ($DRV) versions differ."; fi
-    done
+    vchk "Fabric Manager" "$fmv"
+    if [ -n "$fmv" ] && [ "${fmv%%.*}" -lt 100 ] 2>/dev/null && ! ldconfig -p 2>/dev/null | grep -q 'libnvidia-fmdrv'; then
+      wrn "libnvidia-fmdrv.so.1 라이브러리가 보이지 않습니다(드라이버가 제공하며, 없으면 Fabric Manager가 시작되지 않음)." "libnvidia-fmdrv.so.1 not found (provided by the driver; Fabric Manager cannot start without it)."
+    fi
     s=$(svc nvidia-fabricmanager)
     case $s in active/enabled) ok "nvidia-fabricmanager 서비스: $s" "nvidia-fabricmanager service: $s" ;;
                active/disabled) wrn "nvidia-fabricmanager 서비스가 enable되어 있지 않습니다($s)." "nvidia-fabricmanager service is not enabled ($s)."; fx "Fabric Manager 서비스 켜기" "Start the Fabric Manager service" ;;
                active/*) ok "nvidia-fabricmanager 서비스: $s" "nvidia-fabricmanager service: $s" ;;
                *) bad "nvidia-fabricmanager 서비스가 동작하지 않습니다($s)." "nvidia-fabricmanager service is not running ($s)."
-                  [ -n "${fm// /}" ] && fx "Fabric Manager 서비스 켜기" "Start the Fabric Manager service" ;; esac
+                  [ -n "$fmv" ] && fx "Fabric Manager 서비스 켜기" "Start the Fabric Manager service" ;; esac
   fi
   if [ -n "$fab" ]; then
     if [ "$(sort -u <<<"$fab")" = Completed ]; then ok "Fabric 상태: 전 GPU Completed" "Fabric state: all GPUs Completed"
     else s=$(sort <<<"$fab" | uniq -c | awk '{n=$1; $1=""; printf "%s x%s ", substr($0,2), n}')
          bad "Fabric 상태 이상: $s" "Fabric state abnormal: $s"; fi
   fi
-  for v in $imex $nscq; do
-    if [ "$(upv "$v")" = "$DRV" ]; then ok "버전 일치: $v" "Version matches: $v"
-    else bad "$v 가 드라이버($DRV)와 버전이 다릅니다." "$v differs from driver version ($DRV)."; fi
-  done
+  for v in $imex $nscq $nvsdm; do vchk "${v%%=*}" "$(upv "$v")"; done
   [ -n "${imex// /}" ] && info "nvidia-imex 서비스: $(svc nvidia-imex)" "nvidia-imex service: $(svc nvidia-imex)"
-  if [ -n "${nvlsm// /}" ]; then ok "nvlsm 설치됨: $nvlsm" "nvlsm installed: $nvlsm"
-  elif [[ $GPUNAME =~ B[23]00 ]]; then wrn "Blackwell HGX인데 nvlsm이 설치되어 있지 않습니다." "Blackwell HGX but nvlsm is not installed."; fi
-  kv FABRIC_MANAGER "$( [ -n "${fm// /}" ] && upv "${fm%% *}" || echo not_installed )"
-  sm "HGX - FM $(upv "${fm%% *}")" "HGX - FM $(upv "${fm%% *}")"
+  if { have lspci && [ "$nsw" = 0 ]; } || [[ $GPUNAME =~ B[23]00 ]]; then    # NVLink5 (Blackwell HGX): NVSwitch is reached through the CX7 bridge
+    if [ -n "${nvlsm// /}" ]; then ok "nvlsm 설치됨: $nvlsm" "nvlsm installed: $nvlsm"
+    else wrn "Blackwell HGX인데 nvlsm이 설치되어 있지 않습니다." "Blackwell HGX but nvlsm is not installed."; fi
+    if lsmodq ib_umad; then
+      if umad_persist; then ok "ib_umad 모듈 로드됨, 부팅 시 자동 로드 설정 있음 ($UMADSRC)" "ib_umad module loaded and set to load at boot ($UMADSRC)"
+      else wrn "ib_umad 모듈이 지금은 로드돼 있지만 부팅 시 자동 로드 설정을 찾지 못했습니다. 재부팅 후 Fabric Manager가 시작되지 않을 수 있습니다." "ib_umad is loaded now, but no load-at-boot setting was found. Fabric Manager may fail to start after a reboot."; fi
+    else
+      bad "ib_umad 모듈이 로드되지 않았습니다. Blackwell HGX에서는 이 모듈이 없으면 Fabric Manager가 시작되지 않습니다(modprobe ib_umad)." "ib_umad module is not loaded. On Blackwell HGX, Fabric Manager cannot start without it (modprobe ib_umad)."
+    fi
+  elif [ -n "${nvlsm// /}" ]; then ok "nvlsm 설치됨: $nvlsm" "nvlsm installed: $nvlsm"; fi
+  kv FABRIC_MANAGER "${fmv:-not_installed}"
+  sm "HGX - FM ${fmv:-없음}" "HGX - FM ${fmv:-none}"
 }
 
 chk_cuda() {
   sec "CUDA" "CUDA"
-  local d link v jv list="" pk maj need=0 x
+  local d link v jv list="" pk maj need=0 x dmax="" over="" mm
+  dmax=$(awk -F': *' '/^CUDA Version/ {print $2; exit}' <<<"$SMIQ" | grep -oE '^[0-9.]+')
+  [ -z "$dmax" ] && [ $SMI = 1 ] && dmax=$(t nvidia-smi | grep -oE 'CUDA Version: *[0-9.]+' | grep -oE '[0-9.]+$' | head -1)
+  kv DRIVER_MAX_CUDA "${dmax:--}"
   for d in "$R"/usr/local/cuda-*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     v=${d##*cuda-}
@@ -390,8 +652,78 @@ chk_cuda() {
   have nvcc && info "현재 셸의 nvcc: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))" "nvcc in this shell: $(command -v nvcc) ($(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\).*/\1/p'))"
   v=$(printf '%s\n' $list | sed 's/(run)//' | sort -V | tail -1); maj=${v%%.*}
   case $maj in 13) need=580 ;; 12) need=525 ;; 11) need=450 ;; esac
-  [ "$need" -gt 0 ] && [ -n "$DRV" ] && [ "${DRV%%.*}" -lt "$need" ] && wrn "CUDA $v 는 드라이버 $need 이상이 필요합니다(현재 $DRV)." "CUDA $v needs driver >= $need (current $DRV)."
+  if [ -n "$dmax" ]; then
+    for x in $list $(sed -nE 's/.*cuda(-toolkit)?-([0-9]+)-([0-9]+)=.*/\2.\3/p' <<<"${pk// /$'\n'}"); do
+      mm=$(cut -d. -f1,2 <<<"${x%"(run)"}")
+      [ "$(printf '%s\n' "$mm" "$dmax" | sort -V | tail -1)" != "$dmax" ] && [[ " $over " != *" $mm "* ]] && over="$over $mm"
+    done
+    if [ -n "$over" ]; then wrn "드라이버($DRV)가 지원하는 CUDA는 ${dmax}까지인데 더 높은 툴킷이 설치돼 있습니다:$over -> 그 툴킷으로 빌드한 프로그램은 실행되지 않을 수 있습니다(드라이버 업데이트 필요)." "The driver ($DRV) supports CUDA up to $dmax, but a newer toolkit is installed:$over -> programs built with it may not run (driver update needed)."
+    else ok "드라이버가 지원하는 CUDA 최대 버전 $dmax >= 설치된 툴킷" "Highest CUDA version supported by the driver ($dmax) >= installed toolkit(s)"; fi
+  elif [ "$need" -gt 0 ] && [ -n "$DRV" ] && [ "${DRV%%.*}" -lt "$need" ]; then
+    wrn "CUDA $v 는 드라이버 $need 이상이 필요합니다(현재 $DRV)." "CUDA $v needs driver >= $need (current $DRV)."
+  fi
   kv CUDA_VERSION "$(echo $list)"; sm "$(echo $list)"
+}
+
+chk_nic() {
+  sec "네트워크 카드 (NIC)" "Network cards (NIC)"
+  local p n pci model drv fw psid st cur ip4 x y cnt=0 vpd pn rated
+  : > "$TMPF"
+  for p in "$R"/sys/class/net/*; do
+    [ -e "$p/device" ] || continue            # physical ports only
+    n=${p##*/}; cnt=$((cnt + 1))
+    pci=$(basename "$(readlink -f "$p/device")")
+    drv="-"; [ -e "$p/device/driver" ] && drv=$(basename "$(readlink -f "$p/device/driver")")
+    model=""; pn=""; rated=""
+    if have lspci && [[ $pci =~ ^[0-9a-f]{4}: ]]; then
+      x=$(lspci -s "$pci" 2>/dev/null | head -1 | cut -d' ' -f2- | sed 's/^[^:]*: //; s/ (rev [0-9a-f]*)$//')
+      if [[ $x == *"["*"]" ]]; then model="${x%% *} ${x##*[}"; model=${model%]}
+      else model=$(sed 's/ Corporation//; s/ Technologies//; s/ Inc\. and subsidiaries//; s/ Limited//; s/Ethernet Controller //' <<<"$x"); fi
+      if [ $ROOT = 1 ]; then                  # part number and rated speed from the card's VPD
+        vpd=$(t lspci -vv -s "$pci")
+        pn=$(sed -nE 's/.*\[PN\][^:]*: *([A-Za-z0-9._\/-]+).*/\1/p' <<<"$vpd" | head -1)
+        x=$(grep -i 'product name' <<<"$vpd" | grep -oiE '[0-9]+ ?(Gb/s|GbE|Gbps)' | grep -oE '[0-9]+' | sort -n | tail -1)
+        [ -n "$x" ] && rated=$((x * 1000))
+      fi
+    fi
+    if [ -z "$model" ]; then
+      case $drv in rndis_host|cdc_ether) model="USB NIC to BMC ($drv)" ;; *) model="($drv)" ;; esac
+    fi
+    fw=""
+    if have ethtool; then
+      fw=$(t ethtool -i "$n" | sed -n 's/^firmware-version: *//p')
+      x=$(t ethtool "$n" | awk '/Supported link modes:/{f=1} f && /Supported pause|Supports auto|Supported FEC|Advertised/{f=0} f' | grep -oE '[0-9]+base' | grep -oE '[0-9]+' | sort -n | tail -1)
+      [ -n "$x" ] && rated=$x
+    fi
+    [ -n "$fw" ] || fw=$(cat "$p"/device/infiniband/*/fw_ver 2>/dev/null | head -1)
+    psid=$(cat "$p"/device/infiniband/*/board_id 2>/dev/null | head -1)
+    st=$(cat "$p/operstate" 2>/dev/null); cur=$(cat "$p/speed" 2>/dev/null)
+    { [[ $cur =~ ^[0-9]+$ ]] && [ "$cur" -gt 0 ]; } || cur=0
+    ip4=$(ip -4 -o addr show dev "$n" scope global 2>/dev/null | awk '{print $4}' | paste -sd, -)
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$n" "$model" "${psid:--}" "${fw:--}" "$drv" "${st:-?}" "$cur" "$ip4" "${pn:--}" "${rated:-0}" >> "$TMPF"
+  done
+  if [ $cnt = 0 ]; then na; info "물리 네트워크 포트를 찾지 못했습니다." "No physical network port found."; sm "없음" "none"; return; fi
+  info "포트별 (이름 / 모델 / 펌웨어 / 상태 / 속도 현재/정격 / IP):" "Per port (name / model / firmware / state / speed now/rated / IP):"
+  sort -V "$TMPF" | awk -F'|' 'function g(s) {return s + 0 == 0 ? "-" : (s >= 1000 && s % 1000 == 0 ? s / 1000 "G" : s "M")}
+    {sp = g($7); if ($10 + 0 > 0) sp = sp "/" g($10); printf "%-16s %-30s fw %-24s %-5s %-10s %s\n", $1, substr($2,1,30), $4, $6, sp, $8}' | raw
+  info "모델별 요약 (모델 [파트 넘버] / 포트 수 / 펌웨어):" "By model (model [part number] / ports / firmware):"
+  awk -F'|' '{k = $2 ($3 != "-" ? " (PSID " $3 ")" : "") ($9 != "-" ? " [" $9 "]" : ""); c[k]++
+              if (index("," f[k] ",", "," $4 ",") == 0) f[k] = f[k] (f[k] == "" ? "" : ",") $4}
+       END {for (k in c) printf "%-58s x%-3d fw %s\n", k, c[k], f[k]}' "$TMPF" | sort | raw
+  x=$(awk -F'|' '$4 != "-" {k = $2 ($3 != "-" ? " (PSID " $3 ")" : "") ($9 != "-" ? " [" $9 "]" : ""); if (!((k, $4) in s)) {s[k, $4] = 1; n[k]++}}
+       END {for (k in n) if (n[k] > 1) printf "%s; ", k}' "$TMPF")
+  if [ -n "$x" ]; then wrn "같은 모델인데 펌웨어 버전이 서로 다릅니다: ${x%; }" "Same model but different firmware versions: ${x%; }"
+  else ok "같은 모델끼리 펌웨어 버전 일치" "Firmware is consistent within each model"; fi
+  # link speed below the rated speed of the card: a warning for fast ports (25G and above), a note for the rest
+  x=$(awk -F'|' 'function g(s) {return s >= 1000 && s % 1000 == 0 ? s / 1000 "G" : s "M"}
+       $6 == "up" && $7 + 0 > 0 && $10 + 0 >= 25000 && $7 + 0 < $10 + 0 {printf "%s %s/%s  ", $1, g($7), g($10)}' "$TMPF")
+  y=$(awk -F'|' 'function g(s) {return s >= 1000 && s % 1000 == 0 ? s / 1000 "G" : s "M"}
+       $6 == "up" && $7 + 0 > 0 && $10 + 0 > 0 && $10 + 0 < 25000 && $7 + 0 < $10 + 0 {printf "%s %s/%s  ", $1, g($7), g($10)}' "$TMPF")
+  [ -n "$x" ] && wrn "정격보다 낮은 속도로 연결된 고속 포트(현재/정격): ${x}-> 케이블, 스위치 포트 설정 확인" "Fast ports linked below their rated speed (now/rated): ${x}-> check cable and switch port settings"
+  [ -n "$y" ] && info "정격보다 낮은 속도로 연결된 포트(현재/정격): ${y}(1G 스위치에 연결한 것이면 정상)" "Ports linked below their rated speed (now/rated): ${y}(normal when connected to a 1G switch)"
+  x=$(cut -d'|' -f2 "$TMPF" | sort -u | grep -c .)
+  sm "포트 ${cnt}개, 모델 ${x}종, 링크 up $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .)개" "$cnt ports, $x models, $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .) up"
+  kv NIC_PORTS "$cnt"
 }
 
 chk_ofed() {
@@ -430,9 +762,6 @@ chk_ofed() {
     if [ "$act" = 0 ]; then wrn "전 포트 DOWN (${tot}개). 케이블/스위치 연결을 확인하세요." "All $tot ports DOWN. Check cables/switch."
     elif [ "$act" = "$tot" ]; then ok "포트 ${tot}개 전부 ACTIVE" "All $tot ports ACTIVE"
     else ok "포트 ACTIVE ${act}개 / DOWN $((tot-act))개 (DOWN은 미연결 포트면 정상)" "Ports: $act ACTIVE / $((tot-act)) DOWN (DOWN is normal for unused ports)"; fi
-    x=$(awk '{k=$3; f[k]=f[k] " " $4} END{for (k in f) {n=split(f[k],a," "); delete s; c=0; for (i=1;i<=n;i++) if (!(a[i] in s)) {s[a[i]]=1; c++}; if (c>1) printf "%s ", k}}' "$TMPF" | sed 's/ $//')
-    if [ -n "$x" ]; then wrn "같은 NIC 모델(PSID $x)인데 펌웨어 버전이 서로 다릅니다." "Same NIC model (PSID $x) but different firmware versions."
-    else ok "NIC 펌웨어: 같은 모델끼리 버전 일치" "NIC firmware: consistent within each model"; fi
     sm "${ofed:-inbox}, ACTIVE $act/$tot"
   elif [ "$n" -gt 0 ]; then
     lsmodq mlx5_ib || bad "RDMA 장치가 보이지 않습니다(mlx5_ib 미로드: linux-modules-extra 또는 OFED 확인)." "No RDMA device (mlx5_ib not loaded: check linux-modules-extra or OFED)."
@@ -530,7 +859,7 @@ chk_autoupd() {
 
 chk_errors() {
   sec "오류 이력 (최근 30일)" "Error history (last 30 days)"
-  local log="" x crit s=""
+  local log="" x crit s="" dev
   have journalctl && log=$(TMO=60 t journalctl -k --since "30 days ago" --no-pager -o short-iso)
   [ -n "$log" ] || log=$(t dmesg -T)
   [ -n "$log" ] || { na; info "커널 로그가 비어 있거나 읽지 못했습니다(root 필요)." "Kernel log empty or unreadable (root needed)."; sm "로그 없음" "no log"; return; }
@@ -544,7 +873,13 @@ chk_errors() {
   fi
   x=$(grep -c 'SXid' <<<"$log")
   if [ "$x" -gt 0 ]; then wrn "NVSwitch SXid ${x}건" "NVSwitch SXid x$x"; grep 'SXid' <<<"$log" | tail -2 | cut -c1-160 | raw; fi
-  x=$(grep -ci 'fallen off the bus' <<<"$log"); [ "$x" -gt 0 ] && bad "GPU fallen off the bus ${x}건" "GPU fallen off the bus x$x"
+  x=$(grep -ci 'fallen off the bus' <<<"$log")
+  if [ "$x" -gt 0 ]; then
+    bad "GPU fallen off the bus ${x}건" "GPU fallen off the bus x$x"
+    for dev in $(grep -i 'fallen off the bus' <<<"$log" | grep -oiE 'PCI:[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}(\.[0-9a-f])?' | sort -u); do
+      rp "$(gpu_ref "$dev") (버스에서 이탈: fallen off the bus. S/N이 ?이면 슬롯 위치로 확인)" "$(gpu_ref "$dev") (fallen off the bus; if S/N is ?, identify it by slot)"
+    done
+  fi
   x=$(grep -cE 'AER:.*(Uncorrect|Fatal)|PCIe Bus Error: severity=Uncorrect' <<<"$log")
   if [ "$x" -gt 0 ]; then bad "PCIe AER 정정 불가 오류 ${x}건" "PCIe AER uncorrectable errors x$x"; else ok "PCIe AER 정정 불가 오류 없음" "No PCIe AER uncorrectable errors"; fi
   x=$(grep -cE 'PCIe Bus Error: severity=Correct' <<<"$log"); [ "$x" -gt 20 ] && wrn "PCIe AER 정정 오류 ${x}건(특정 슬롯 반복 여부 확인)" "PCIe AER corrected errors x$x (check for a repeating slot)"
@@ -555,23 +890,31 @@ chk_errors() {
 
 chk_bmclog() {
   sec "BMC 이벤트 / 센서" "BMC events / sensors"
-  local si pct sel n ab cut recent old ent
+  local si pct sel n ab cut recent old ent sdr res="" nr=0
   if ! have ipmitool || [ $ROOT = 0 ]; then na; info "ipmitool이 없거나 root가 아니어서 건너뜁니다." "ipmitool missing or not root: skipped."; sm "건너뜀" "skipped"; return; fi
   si=$(t ipmitool sel info) || { na; info "SEL을 읽지 못했습니다." "Cannot read SEL."; sm "읽기 실패" "unreadable"; return; }
   pct=$(awk -F': ' '/Percent Used/{print $2+0}' <<<"$si"); ent=$(awk -F': ' '/^Entries/{print $2}' <<<"$si")
   [ "${pct:-0}" -ge 90 ] && wrn "SEL이 거의 가득 찼습니다(${pct}%)." "SEL is almost full (${pct}%)."
   sel=$(TMO=90 t ipmitool sel elist)
+  sdr=$(TMO=60 t ipmitool sdr elist)
   cut=$(date -d '30 days ago' +%y%m%d)
   local re='critical|uncorrectable|non-recoverable|fail|AC lost|Upper Non|Lower Non|Bus Fatal|PERR|SERR|IERR|Thermal Trip'
   recent=$(awk -F'|' -v c="$cut" '{d=$2; gsub(/ /,"",d); n=split(d,a,"/"); if (n!=3) next; if (length(a[3])==4) a[3]=substr(a[3],3); k=a[3] a[1] a[2]; if (length(k)==6 && k+0 >= c+0) print}' <<<"$sel" |
            grep -E '\| *Asserted *$' | grep -iE "$re")
   old=$(grep -E '\| *Asserted *$' <<<"$sel" | grep -ciE "$re")
+  # a threshold event whose sensor reads "ok" now is resolved history, not an open problem
+  if [ -n "$recent" ] && [ -n "$sdr" ]; then
+    res=$(awk -F'|' 'NR == FNR {n = $1; gsub(/^ +| +$/, "", n); s = $3; gsub(/ /, "", s); if (length(n) > 2) st[n] = s; next}
+                     $5 ~ /going (high|low)/ {for (n in st) if (st[n] == "ok" && index($4, n)) {print; next}}' <(printf '%s\n' "$sdr") <(printf '%s\n' "$recent"))
+    if [ -n "$res" ]; then nr=$(grep -c . <<<"$res"); recent=$(grep -vxF -f <(printf '%s\n' "$res") <<<"$recent"); fi
+  fi
   n=$(grep -c . <<<"$recent")
   if [ "$n" -gt 0 ]; then
     wrn "최근 30일 SEL 주요 이벤트 ${n}건:" "SEL critical events in the last 30 days: $n"
     tail -5 <<<"$recent" | cut -c1-150 | raw
   else ok "최근 30일 SEL 주요 이벤트 없음 (전체 ${ent}건 중 과거 주요 이벤트 ${old}건)" "No critical SEL events in the last 30 days ($ent entries total, $old older critical events)"; fi
-  ab=$(TMO=60 t ipmitool sdr elist | awk -F'|' '{s=$3; gsub(/ /,"",s)} s!="ok" && s!="ns" && s!="" {print $1 "(" s ")"}' | tr -s ' ' | tr '\n' ' ')
+  [ "$nr" -gt 0 ] && info "최근 30일 임계치 이벤트 ${nr}건은 해당 센서가 지금 정상이라 해소된 이력으로 봅니다." "$nr threshold event(s) in the last 30 days are treated as resolved history: their sensors read ok now."
+  ab=$(awk -F'|' '{s=$3; gsub(/ /,"",s)} s!="ok" && s!="ns" && s!="" {print $1 "(" s ")"}' <<<"$sdr" | tr -s ' ' | tr '\n' ' ')
   if [ -n "${ab// /}" ]; then bad "비정상 센서: $ab" "Abnormal sensors: $ab"; else ok "센서 전부 정상(ok)" "All sensors ok"; fi
   sm "센서 $([ -n "${ab// /}" ] && echo 이상 || echo 정상), 최근 SEL ${n}건" "sensors $([ -n "${ab// /}" ] && echo ABNORMAL || echo ok), recent SEL $n"
 }
@@ -739,7 +1082,7 @@ chk_boot() {
 }
 
 chk_stack() {
-  sec "컨테이너 / 스케줄러 / 모니터링" "Containers / scheduler / monitoring"
+  sec "컨테이너 / 모니터링" "Containers / monitoring"
   local v any=0 s=""
   v=$(pkgs '^nvidia-container-toolkit$'); [ -n "${v// /}" ] && { any=1; s="container-toolkit"; info "nvidia-container-toolkit: $(upv "$v")"; }
   if have docker; then any=1; s="$s docker"
@@ -748,11 +1091,7 @@ chk_stack() {
   fi
   v=$(pkgs '^datacenter-gpu-manager(-[0-9]+-core)?$')
   [ -n "${v// /}" ] && { any=1; s="$s DCGM"; info "DCGM: $v/ 서비스: $(svc nvidia-dcgm)" "DCGM: $v/ service: $(svc nvidia-dcgm)"; }
-  if [ "$(systemctl is-active kubelet 2>/dev/null)" = active ]; then any=1; s="$s k8s"
-    wrn "Kubernetes 노드입니다(kubelet 동작 중). 업데이트 전 drain이 필요하고, GPU Operator가 드라이버를 관리하는지 확인하세요." "Kubernetes node (kubelet running). Drain before updating and check whether GPU Operator manages the driver."; fi
-  if [ "$(systemctl is-active slurmd 2>/dev/null)" = active ]; then any=1; s="$s slurm"
-    wrn "Slurm 노드입니다(slurmd 동작 중). 업데이트 전 drain이 필요합니다." "Slurm node (slurmd running). Drain before updating."; fi
-  if [ $any = 0 ]; then na; info "해당 없음 (docker, container-toolkit, DCGM, k8s, Slurm 없음)" "None found (no docker, container-toolkit, DCGM, k8s, Slurm)"; s="-"; fi
+  if [ $any = 0 ]; then na; info "해당 없음 (docker, container-toolkit, DCGM 없음)" "None found (no docker, container-toolkit, DCGM)"; s="-"; fi
   sm "${s# }"
   return 0
 }
@@ -769,6 +1108,8 @@ render() { # render <ko|en> : header + checklist + issue list + details
     if [ $((nf + nw)) -gt 0 ]; then echo; echo "[확인할 항목]"
       for x in "${FK[@]+"${FK[@]}"}"; do echo "  [문제] $x"; done
       for x in "${WK[@]+"${WK[@]}"}"; do echo "  [주의] $x"; done; fi
+    if [ ${#RPK[@]} -gt 0 ]; then echo; echo "[교체 검토 대상 부품]  위치와 시리얼"
+      for x in "${RPK[@]}"; do echo "  - $x"; done; fi
     if [ ${#FXK[@]} -gt 0 ]; then echo; echo "[nvfix로 바로 고칠 수 있는 항목]  실행: sudo nvfix  (미리 보기: sudo nvfix --dry-run)"
       for x in "${FXK[@]}"; do echo "  - $x"; done; fi
     echo; echo "[상세]"; cat "$KO"; printf '\n■ 요약값 (이름 = 값, 다른 도구가 읽어 가는 용도)\n'
@@ -781,6 +1122,8 @@ render() { # render <ko|en> : header + checklist + issue list + details
     if [ $((nf + nw)) -gt 0 ]; then echo; echo "[ITEMS TO REVIEW]"
       for x in "${FE[@]+"${FE[@]}"}"; do echo "  [FAIL] $x"; done
       for x in "${WE[@]+"${WE[@]}"}"; do echo "  [WARN] $x"; done; fi
+    if [ ${#RPE[@]} -gt 0 ]; then echo; echo "[PARTS TO CONSIDER REPLACING]  location and serial"
+      for x in "${RPE[@]}"; do echo "  - $x"; done; fi
     if [ ${#FXE[@]} -gt 0 ]; then echo; echo "[ITEMS THAT nvfix CAN FIX]  run: sudo nvfix  (preview: sudo nvfix --dry-run)"
       for x in "${FXE[@]}"; do echo "  - $x"; done; fi
     echo; echo "[DETAILS]"; cat "$EN"; printf '\n--- Summary values (name = value, read by other tools) ---\n'
@@ -790,7 +1133,7 @@ render() { # render <ko|en> : header + checklist + issue list + details
 
 base
 [ $ROOT = 1 ] || { WK+=("실행: root가 아니어서 일부 항목(BIOS, BMC, PCIe 링크, 커널 로그)을 건너뜁니다."); WE+=("Run: not root, some checks (BIOS, BMC, PCIe link, kernel log) are skipped."); }
-chk_system; chk_fw; chk_gpu; chk_driver; chk_hgx; chk_cuda; chk_ofed; chk_gds
+chk_system; chk_fw; chk_psu; chk_gpu; chk_driver; chk_hgx; chk_cuda; chk_nic; chk_ofed; chk_gds
 chk_autoupd; chk_errors; chk_bmclog; chk_raid; chk_disk; chk_boot; chk_stack
 endsec
 if [ $LK = 1 ]; then render ko; else render en; fi

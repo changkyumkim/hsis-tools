@@ -1,4 +1,6 @@
 # version | date | english | korean      (newest first; one line per version)
+1.9.0 | 2026-12-16 | nvcheck 1.7.0: hostname check, PSU section, DIMM inventory, GPU temperature judged by each GPU's own limit, throttling, ECC detail and serials, list of parts to consider replacing, Fabric Manager judged by version format, ib_umad on Blackwell, driver max CUDA, NIC part number and rated speed. Removed the Slurm/Kubernetes notes | nvcheck 1.7.0: 호스트네임 점검, PSU 항목, DIMM 구성, GPU 온도를 GPU가 보고하는 한계로 판정, 스로틀, ECC 상세와 시리얼, 교체 검토 대상 부품 목록, Fabric Manager 버전 형식별 판정, Blackwell ib_umad, 드라이버 지원 CUDA 최대 버전, NIC 파트 넘버와 정격 속도. Slurm/Kubernetes 안내 제거
+1.8.0 | 2026-12-16 | nvcheck 1.6.0: new NIC section with model name and firmware for every port, summary by model | nvcheck 1.6.0: 네트워크 카드 항목 추가 (포트마다 모델명과 펌웨어, 모델별 요약)
 1.7.0 | 2026-12-16 | New: nvfix (fixes simple problems, asks first). nvcheck 1.5.0: lists what nvfix can fix, stricter CUDA PATH check | nvfix 추가(간단한 문제 조치, 항목마다 확인). nvcheck 1.5.0: nvfix로 고칠 수 있는 항목 표시, CUDA 경로 검사 강화
 1.6.0 | 2026-12-16 | mkbond 1.2: IPs for other interfaces (e.g. InfiniBand) in sequence, no-bond mode. New command: hsis-tools | mkbond 1.2: 다른 인터페이스(IB 등)에 연속 IP 부여, 본드 없이 IP만 설정. hsis-tools 명령 추가
 1.5.0 | 2026-12-16 | mkbond added. nvcheck: PCIe switch endpoint no longer listed as SAS HBA | mkbond 추가. nvcheck: PCIe 스위치 관리 장치를 SAS HBA로 표시하던 문제 수정

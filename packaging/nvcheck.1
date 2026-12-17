@@ -3,7 +3,7 @@
 nvcheck \- read-only health check for Supermicro GPU servers
 .SH SYNOPSIS
 .B sudo nvcheck
-[\fB\-\-summary\fR] [\fB\-\-issues\fR] [\fB\-\-no\-color\fR] [\fB\-e\fR] [\fB\-k\fR] [\fB\-n\fR] [\fB\-h\fR]
+[\fB\-\-summary\fR] [\fB\-\-issues\fR] [\fB\-\-no\-color\fR] [\fB\-\-collect\fR] [\fB\-\-no\-collect\fR] [\fB\-e\fR] [\fB\-k\fR] [\fB\-n\fR] [\fB\-v\fR] [\fB\-h\fR]
 .SH DESCRIPTION
 Checks the system, power supplies, GPUs, NVIDIA driver, Fabric Manager (HGX),
 CUDA, network cards, Mellanox OFED, GDS, automatic update settings, Xid
@@ -18,6 +18,12 @@ Print only the result and the check overview.
 .B \-\-issues
 Print only the items that need action.
 .TP
+.B \-\-collect
+Collect the logs of every check into a folder even without a problem.
+.TP
+.B \-\-no\-collect
+Do not collect logs even when a check fails.
+.TP
 .B \-\-no\-color
 No colors on screen. Colors are never written to the saved file.
 .TP
@@ -30,6 +36,9 @@ Force Korean on screen.
 .B \-n
 Do not save the report file.
 .TP
+.B \-v, \-\-version
+Show the version of nvcheck and of the hsis-tools package.
+.TP
 .B \-h, \-\-help
 Show help.
 .SH NOTES
@@ -37,3 +46,5 @@ On a local console (KVM/IPMI) Korean cannot be displayed, so the output is
 English automatically. Over SSH it is Korean. Marks: [PASS] ok, [WARN] warning,
 [FAIL] problem, [UNKN] could not be verified, [SKIP] not applicable, [INFO] note.
 The saved file always holds the full report.
+For every check that ends in [FAIL], related logs are collected file by file into
+nvcheck-<host>-<date>-logs/ and packed as tar.gz. Nothing on the server is changed.

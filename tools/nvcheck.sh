@@ -6,15 +6,16 @@
 #   Report file nvcheck-<host>-<date>.txt is saved in Korean (use -e for English).
 set -u
 export LC_ALL=C
-TOOLVER=1.8.0
+TOOLVER=1.9.0
+PKGV=$(cat /usr/share/hsis-tools/VERSION 2>/dev/null)     # version of the hsis-tools package this tool came with
 R=${NVCHECK_ROOT:-}            # test-only path prefix (normally empty)
-SAVE=1; LK=1; FORCE_EN=0; MODE=full; COLOR=auto
+SAVE=1; LK=1; FORCE_EN=0; MODE=full; COLOR=auto; COLLECT=auto
 case "${TERM:-dumb}" in linux|vt100|vt102|vt220|dumb) LK=0 ;; esac   # consoles that cannot draw Korean
 HELP=0
 PROG=$0; command -v "$(basename "$0")" >/dev/null 2>&1 && PROG=$(basename "$0")   # installed: "nvcheck", local: "./nvcheck.sh"
 for a in "$@"; do case $a in
-  -n) SAVE=0 ;; -e) LK=0; FORCE_EN=1 ;; -k) LK=1 ;; --summary) MODE=summary ;; --issues) MODE=issues ;; --no-color) COLOR=never ;;
-  -h|--help|-help) HELP=1 ;; *) HELP=2 ;; esac; done
+  -n) SAVE=0 ;; -e) LK=0; FORCE_EN=1 ;; -k) LK=1 ;; --summary) MODE=summary ;; --issues) MODE=issues ;; --no-color) COLOR=never ;; --collect) COLLECT=all ;; --no-collect) COLLECT=never ;;
+  -v|--version) HELP=3 ;; -h|--help|-help) HELP=1 ;; *) HELP=2 ;; esac; done
 usage() {
   if [ $LK = 1 ]; then cat <<U
 nvcheck $TOOLVER - Supermicro GPU 서버 점검 (읽기 전용: 서버를 바꾸지 않습니다)
@@ -24,15 +25,20 @@ nvcheck $TOOLVER - Supermicro GPU 서버 점검 (읽기 전용: 서버를 바꾸
   --summary     종합 결과와 점검표만 화면에 출력
   --issues      조치가 필요한 항목만 화면에 출력
   --no-color    화면에 색상을 쓰지 않음
+  --collect     문제가 없어도 모든 항목의 로그를 폴더로 수집 (검수 증빙, 케이스 접수용. 1~3분 걸릴 수 있음)
+  --no-collect  문제가 있어도 로그를 수집하지 않음
   -e            화면과 저장 파일을 모두 영어로
   -k            화면을 한글로 강제 (SSH에서 영어로 나올 때)
   -n            파일을 저장하지 않음
+  -v, --version 버전 (nvcheck 버전과 hsis-tools 묶음 버전)
   -h, --help    이 안내
 
 언어: 로컬 콘솔(KVM/IPMI 화면)은 한글이 깨져서 자동으로 영어로 나옵니다. SSH에서는 한글입니다.
       저장 파일은 보고용이라 기본이 한글입니다(PC에서 열어 보세요).
 표시: [PASS] 정상  [WARN] 주의  [FAIL] 문제  [UNKN] 확인 못 함  [SKIP] 해당 없음  [INFO] 참고 정보
       저장 파일에는 --summary/--issues와 관계없이 전체 내용이 들어갑니다. 색상은 화면에만 씁니다.
+로그: [FAIL]이 나온 항목은 관련 로그를 nvcheck-<호스트>-<날짜>-logs/ 폴더에 파일별로 모으고 tar.gz로 묶습니다.
+      서버 설정은 바꾸지 않고 현재 폴더에 파일만 만듭니다. IP와 시리얼이 들어 있으니 외부로 보낼 때 유의하세요.
 U
   else cat <<U
 nvcheck $TOOLVER - Supermicro GPU server check (read-only: changes nothing)
@@ -42,26 +48,32 @@ Usage: sudo $PROG [option]
   --summary     print only the result and the check overview
   --issues      print only the items that need action
   --no-color    no colors on screen
+  --collect     collect the logs of every check into a folder even without a problem (acceptance evidence, support cases; may take 1-3 minutes)
+  --no-collect  do not collect logs even when a check fails
   -e            English for both the screen and the saved file
   -k            force Korean on screen (garbled on a local console)
   -n            do not save the file
+  -v, --version version (of nvcheck and of the hsis-tools package)
   -h, --help    this help
 
 Language: a local console (KVM/IPMI screen) cannot draw Korean, so it prints English automatically.
           Over SSH it prints Korean. The saved file is Korean by default (open it on a PC).
 Marks: [PASS] ok  [WARN] warning  [FAIL] problem  [UNKN] could not be verified  [SKIP] not applicable  [INFO] note
        The saved file always holds the full report, whatever --summary/--issues says. Colors are used on screen only.
+Logs: for every check that ends in [FAIL], related logs are collected file by file into nvcheck-<host>-<date>-logs/ and packed as tar.gz.
+      Nothing on the server is changed; files are only created in the current folder. They contain IPs and serial numbers.
 U
   fi
 }
+if [ $HELP = 3 ]; then echo "nvcheck $TOOLVER${PKGV:+ (hsis-tools $PKGV)}"; exit 0; fi
 if [ $HELP != 0 ]; then usage; [ $HELP = 2 ] && exit 1; exit 0; fi
 ROOT=0; [ "$(id -u)" = 0 ] && ROOT=1
 KO=$(mktemp); EN=$(mktemp); PKF=$(mktemp); TMPF=$(mktemp); DMF=$(mktemp); GPF=$(mktemp)
 trap 'rm -f "$KO" "$EN" "$PKF" "$TMPF" "$DMF" "$GPF"' EXIT
 FK=(); FE=(); FX=(); WK=(); WE=(); WX=(); UK=(); UE=(); KV=(); FXK=(); FXE=(); RPK=(); RPE=()
-CLS=(); CLNK=(); CLNE=(); CLSK=(); CLSE=()
+CLS=(); CLNK=(); CLNE=(); CLSK=(); CLSE=(); CLKEY=(); CURKEY=""; LOGD=""; KLOG=""; BUGDONE=0; NVL5=no
 CURK=""; CURE=""; SST=O; SSK=""; SSE=""; SECN=0; LASTT=""; MODELSTR=""; HOSTFULL=""
-NOW=$(date '+%F %T')
+NOW=$(date '+%F %T'); STAMP=$(date +%Y%m%d-%H%M)
 HR1="================================================================"
 HR2="----------------------------------------------------------------"
 
@@ -74,9 +86,9 @@ dwid() { local a; a=$(printf '%s' "$1" | tr -d '\200-\377'); echo $(( ${#a} + ($
 padr() { local w; w=$(dwid "$1"); printf '%s%*s' "$1" $(( $2 > w ? $2 - w : 0 )) ''; }
 stname() { case $1 in O) echo PASS ;; '!') echo WARN ;; X) echo FAIL ;; U) echo UNKN ;; *) echo SKIP ;; esac; }
 endsec() { [ -n "$CURK" ] || return 0
-  CLS+=("$SST"); CLNK+=("$CURK"); CLNE+=("$CURE"); CLSK+=("$SSK"); CLSE+=("$SSE")
+  CLS+=("$SST"); CLNK+=("$CURK"); CLNE+=("$CURE"); CLSK+=("$SSK"); CLSE+=("$SSE"); CLKEY+=("$CURKEY")
   sed -i "s/@@ST${SECN}@@/[$(stname "$SST")]/" "$KO" "$EN"; }
-sec()  { endsec; SECN=$((SECN + 1)); CURK=$1; CURE=$2; SST=O; SSK=""; SSE=""; LASTT=""
+sec()  { endsec; SECN=$((SECN + 1)); CURK=$1; CURE=$2; CURKEY=${3:-}; SST=O; SSK=""; SSE=""; LASTT=""     # $3 = which logs to collect when the check fails
          local n; n=$(printf '%02d' "$SECN")
          out "" ""; out "[$n] $(padr "$1" 52) @@ST${SECN}@@" "[$n] $(padr "$2" 52) @@ST${SECN}@@"; out "$HR2"; }
 sm()   { SSK=$1; SSE=${2:-$1}; }
@@ -113,6 +125,18 @@ vchk() { # vchk <name> <version>: a driver-style version must equal the driver; 
   elif [ "$v" = "$DRV" ]; then ok "$n 버전이 드라이버와 일치: $v" "$n version matches driver: $v"
   else bad "$n($v)와 드라이버($DRV) 버전이 다릅니다." "$n ($v) and driver ($DRV) versions differ."; fi
 }
+inst() { # how to install a missing tool on this OS
+  if [ "$FAM" = rpm ]; then echo "sudo dnf install $1"; else echo "sudo apt install $1"; fi; }
+is_nvlmgmt() { # <resolved PCI device dir> <board id>: NVLink management port of an HGX baseboard (multi-function NVIDIA ConnectX bridge)?
+  [ "$NVL5" = yes ] && [[ $2 == NVD* ]] || return 1          # only Blackwell (NVLink5) HGX boards have these ports
+  local dir base n
+  dir=$(dirname "$1"); base=$(basename "$1"); base=${base%.*}
+  n=$(ls -d "$dir/$base".* 2>/dev/null | wc -l)
+  [ "$n" -ge 2 ]
+}
+dserial() { # serial of the disk behind a block device name (partition or disk)
+  local p; p=$(lsblk -no PKNAME "/dev/$1" 2>/dev/null | head -1)
+  t lsblk -dno SERIAL "/dev/${p:-$1}" | head -1; }
 umad_persist() { # is ib_umad loaded at boot? sets UMADSRC
   local f; UMADSRC=""
   for f in "$R"/etc/modules "$R"/etc/modules-load.d/*.conf "$R"/usr/lib/modules-load.d/*.conf "$R"/lib/modules-load.d/*.conf "$R"/etc/rdma/modules/*.conf; do
@@ -148,7 +172,7 @@ base() {
 }
 
 chk_system() {
-  sec "시스템" "System"
+  sec "시스템" "System" sys
   local man prod="" ser board ce=0 ue=0 f up hn x v d lab c u sn nd=0 ns=0 dlu="" dlc=""
   BIOSV=""; BIOSD=""
   hn=$(hostname 2>/dev/null); hn=${hn:-$HOST}; HOSTFULL=$hn
@@ -172,7 +196,7 @@ chk_system() {
     [[ $man == *[Ss]uper* ]] || info "제조사가 Supermicro로 표시되지 않습니다($man)." "Manufacturer is not reported as Supermicro ($man)."
     kv MODEL "$prod"; kv BOARD "$board"; kv SERIAL "$ser"; MODELSTR="$man $prod"
   elif have dmidecode; then unk "root가 아니어서 모델/BIOS/DIMM 정보를 읽지 못했습니다." "Not root: cannot read model/BIOS/DIMM info."
-  else unk "dmidecode가 없어 모델/BIOS/DIMM 정보를 읽지 못했습니다." "dmidecode not installed: cannot read model/BIOS/DIMM info."; fi
+  else unk "dmidecode가 없어 모델/BIOS/DIMM 정보를 읽지 못했습니다. -> 설치: $(inst dmidecode)" "dmidecode not installed: cannot read model/BIOS/DIMM info. -> install: $(inst dmidecode)"; fi
   up=$(uptime -p 2>/dev/null | sed 's/^up //')
   info "OS: $OS_NAME / 커널: $KREL / 가동: $up" "OS: $OS_NAME / Kernel: $KREL / Uptime: $up"
   f=$(lscpu 2>/dev/null | awk -F': +' '/^Model name/{m=$2} /^Socket/{s=$2} END{print m" x"s}')
@@ -240,14 +264,15 @@ chk_fw() {
       info "BMC: 펌웨어 $rev (aux ${aux:--}) / IP ${ip:--}" "BMC: firmware $rev (aux ${aux:--}) / IP ${ip:--}"; kv BMC_FIRMWARE "$rev"
     else wrn "ipmitool로 BMC에 접근하지 못했습니다(ipmi 모듈/장치 확인)." "ipmitool cannot reach the BMC (check ipmi modules/device)."; fi
   elif ! have ipmicfg; then
-    unk "ipmitool/ipmicfg가 없거나 root가 아니어서 BMC 펌웨어 버전을 확인하지 못했습니다." "ipmitool/ipmicfg missing or not root: BMC firmware version not verified."
+    if have ipmitool; then unk "root가 아니어서 BMC 펌웨어 버전을 확인하지 못했습니다." "Not root: BMC firmware version not verified."
+    else unk "ipmitool이 없어 BMC 펌웨어 버전을 확인하지 못했습니다. -> 설치: $(inst ipmitool)" "ipmitool not installed: BMC firmware version not verified. -> install: $(inst ipmitool)"; fi
   fi
   sm "BIOS ${BIOSV:-?} / BMC ${rev:-?}"
 }
 
 chk_psu() {
-  sec "전원 공급 장치 (PSU)" "Power supplies (PSU)"
-  local dm="" sdr="" n=0 slots=0 empty=0 nfail=0 nosn=0 i=0 loc name sn pn st pw num live present failed s_k s_e
+  sec "전원 공급 장치 (PSU)" "Power supplies (PSU)" psu
+  local dm="" sdr="" n=0 slots=0 empty=0 nfail=0 nosn=0 i=0 loc name sn pn st pw num live sens present failed s_k s_e useent=0 unused="" dmn x
   have dmidecode && [ $ROOT = 1 ] && dm=$(t dmidecode -t 39)
   have ipmitool && [ $ROOT = 1 ] && sdr=$(TMO=60 t ipmitool sdr type "Power Supply" | grep -iE '^ *(ps|psu|pws|power supply) *[0-9]* *status')
   : > "$TMPF"
@@ -261,51 +286,70 @@ chk_psu() {
         else if (k == "Model Part Number") pn = v; else if (k == "Status") st = v; else if (k == "Max Power Capacity") pw = v }
       END { flush() }' <<<"$dm" > "$TMPF"
   elif [ -n "$sdr" ]; then
-    awk -F'|' '{n = $1; gsub(/^ +| +$/, "", n); sub(/ *[Ss]tatus$/, "", n); printf "%s|||||\n", n}' <<<"$sdr" > "$TMPF"
-  fi
+    dm=""; awk -F'|' '{n = $1; gsub(/^ +| +$/, "", n); sub(/ *[Ss]tatus$/, "", n); printf "%s|||||\n", n}' <<<"$sdr" > "$TMPF"
+  else dm=""; fi
   if [ ! -s "$TMPF" ]; then
-    unk "PSU 정보를 읽지 못했습니다(root 권한과 dmidecode 또는 ipmitool 필요)." "Cannot read PSU info (needs root and dmidecode or ipmitool)."
+    if ! have dmidecode && ! have ipmitool; then unk "dmidecode와 ipmitool이 없어 PSU를 확인하지 못했습니다. -> 설치: $(inst ipmitool)" "dmidecode and ipmitool are not installed: PSUs not verified. -> install: $(inst ipmitool)"
+    else unk "PSU 정보를 읽지 못했습니다(root 권한과 dmidecode 또는 ipmitool 필요)." "Cannot read PSU info (needs root and dmidecode or ipmitool)."; fi
     sm "확인 못 함" "not verified"; return
   fi
-  info "PSU별 (위치 / 모델 / 용량 / S/N / 상태):" "Per PSU (location / model / capacity / S/N / state):"
+  # A BMC sensor belongs to the dmidecode position with the same number as its entity instance (10.N <-> PSUN).
+  # The number in the sensor name (PS2) is only a running count, so it is used only when the entity numbers do not fit.
+  if [ -n "$dm" ] && [ -n "$sdr" ]; then
+    dmn=" $(cut -d'|' -f1 "$TMPF" | grep -oE '[0-9]+' | tr '\n' ' ')"; useent=1
+    for x in $(awk -F'|' '{e = $4; gsub(/ /, "", e); if (e ~ /^[0-9]+\.[0-9]+$/) {sub(/^[0-9]+\./, "", e); print e} else print "x"}' <<<"$sdr"); do
+      [[ $dmn == *" $x "* ]] || useent=0
+    done
+  fi
+  info "PSU별 (위치 / BMC 센서 / 모델 / 용량 / S/N / 상태):" "Per PSU (location / BMC sensor / model / capacity / S/N / state):"
   while IFS='|' read -r loc name sn pn st pw; do
-    i=$((i + 1)); slots=$((slots + 1))
+    i=$((i + 1))
     num=$(grep -oE '[0-9]+' <<<"$loc" | head -1); num=${num:-$i}
-    live=$(awk -F'|' -v n="$num" '{nm = $1; if (match(nm, /[0-9]+/) && substr(nm, RSTART, RLENGTH) + 0 == n + 0) {s = $5; gsub(/^ +| +$/, "", s); print (s == "" ? "-" : s); exit}}' <<<"$sdr")
+    x=$(awk -F'|' -v n="$num" -v ent="$useent" '{
+          if (ent == 1) { k = $4; gsub(/ /, "", k); sub(/^[0-9]+\./, "", k) }
+          else { k = ""; if (match($1, /[0-9]+/)) k = substr($1, RSTART, RLENGTH) }
+          if (k != "" && k + 0 == n + 0) { nm = $1; gsub(/^ +| +$/, "", nm); sub(/ *[Ss]tatus$/, "", nm); s = $5; gsub(/^ +| +$/, "", s); print nm "|" (s == "" ? "-" : s); exit } }' <<<"$sdr")
+    sens=${x%%|*}; live=${x#*|}; [ -n "$x" ] || { sens=""; live=""; }
     present=1; [[ $st == *"Not Present"* ]] && present=0
-    [ -z "$st" ] && [ -n "$live" ] && [[ ${live,,} != *"presence detected"* ]] && present=0
-    [[ ${live,,} == *"presence detected"* ]] && present=1
-    failed=0; [[ $st =~ Critical|Non-recoverable ]] && failed=1
+    if [ -n "$live" ]; then
+      if [[ ${live,,} == *"presence detected"* ]]; then present=1; else present=0; fi
+    elif [ -n "$sdr" ] && [ -n "$dm" ] && [ $present = 0 ]; then
+      unused="$unused${loc:-PSU$i} "; continue      # nothing installed and no BMC sensor: a position this chassis configuration does not use
+    fi
+    slots=$((slots + 1)); [ "$sens" = "$loc" ] && sens=""
+    failed=0; [[ $st =~ Critical|Non-recoverable ]] && [ -z "$live" ] && failed=1
     grep -qiE 'failure detected|predictive failure|ac lost|input lost|config error' <<<"$live" && failed=1
     if [ $present = 0 ]; then
       empty=$((empty + 1))
-      out "$(printf '         %-8s (빈 슬롯)' "${loc:-PSU$i}")" "$(printf '         %-8s (empty slot)' "${loc:-PSU$i}")"
+      out "$(printf '         %-6s %-5s (빈 슬롯)' "${loc:-PSU$i}" "${sens:--}")" "$(printf '         %-6s %-5s (empty slot)' "${loc:-PSU$i}" "${sens:--}")"
       continue
     fi
     n=$((n + 1)); name=${name:-${pn:--}}
     [ -n "$sn" ] || nosn=$((nosn + 1))
     if [ $failed = 1 ]; then
       nfail=$((nfail + 1)); s_k="장애 (${live:-$st})"; s_e="FAILED (${live:-$st})"
-      rp "PSU ${loc:-$i} ($name) - S/N ${sn:-?} (전원 장애: ${live:-$st})" "PSU ${loc:-$i} ($name) - S/N ${sn:-?} (power supply fault: ${live:-$st})"
+      rp "PSU ${loc:-$i}${sens:+ (BMC $sens)} ($name) - S/N ${sn:-?} (전원 장애: ${live:-$st})" "PSU ${loc:-$i}${sens:+ (BMC $sens)} ($name) - S/N ${sn:-?} (power supply fault: ${live:-$st})"
     else s_k="정상"; s_e="OK"; fi
-    out "$(printf '         %-8s %-18s %-8s S/N %-18s %s' "${loc:-PSU$i}" "$name" "${pw:--}" "${sn:-?}" "$s_k")" "$(printf '         %-8s %-18s %-8s S/N %-18s %s' "${loc:-PSU$i}" "$name" "${pw:--}" "${sn:-?}" "$s_e")"
+    out "$(printf '         %-6s %-5s %-16s %-7s S/N %-17s %s' "${loc:-PSU$i}" "${sens:--}" "$name" "${pw:--}" "${sn:-?}" "$s_k")" "$(printf '         %-6s %-5s %-16s %-7s S/N %-17s %s' "${loc:-PSU$i}" "${sens:--}" "$name" "${pw:--}" "${sn:-?}" "$s_e")"
   done < "$TMPF"
   if [ $nfail -gt 0 ]; then bad "PSU ${nfail}개 장애 (장착 ${n}개 / 슬롯 ${slots}개)" "$nfail PSU(s) FAILED ($n installed / $slots slots)"
   else ok "PSU ${n}개 정상 (슬롯 ${slots}개, 빈 슬롯 ${empty}개)" "$n PSU(s) OK ($slots slots, $empty empty)"; fi
-  [ -z "$sdr" ] && info "ipmitool로 현재 상태를 읽지 못해 부팅 시점 정보(dmidecode)만 반영했습니다." "Live state not available from ipmitool: only boot-time data (dmidecode) is shown."
+  [ -n "$unused" ] && info "dmidecode에는 ${unused}자리도 나오지만 BMC에 해당 센서가 없습니다. 이 구성에서 쓰지 않는 자리로 보고 슬롯 수에서 뺐습니다." "dmidecode also lists ${unused}but the BMC has no sensor there: treated as positions this configuration does not use, left out of the slot count."
+  [ $useent = 1 ] && info "SEL과 BMC 화면의 PS 번호는 위 표의 'BMC 센서' 열 기준입니다(위치 번호와 다를 수 있음)." "PS numbers in the SEL and the BMC screen follow the 'BMC sensor' column above (they can differ from the location number)."
   [ $nosn -gt 0 ] && info "시리얼 정보를 읽지 못한 PSU ${nosn}개 (BMC의 FRU 정보 확인)" "$nosn PSU(s) without a readable serial (check the FRU data in the BMC)"
+  [ -z "$sdr" ] && info "ipmitool로 현재 상태를 읽지 못해 부팅 시점 정보(dmidecode)만 반영했습니다.$(have ipmitool || echo " -> 설치: $(inst ipmitool)")" "Live state not available from ipmitool: only boot-time data (dmidecode) is shown.$(have ipmitool || echo " -> install: $(inst ipmitool)")"
   kv PSU_COUNT "$n/$slots"
   sm "${n}개 장착 / 슬롯 ${slots}개$([ $empty -gt 0 ] && echo ", 빈 슬롯 ${empty}개")$([ $nosn -gt 0 ] && echo ", 시리얼 미확인 ${nosn}개")$([ $nfail -gt 0 ] && echo ", 장애 ${nfail}개")" "$n installed / $slots slots$([ $empty -gt 0 ] && echo ", $empty empty")$([ $nosn -gt 0 ] && echo ", $nosn without serial")$([ $nfail -gt 0 ] && echo ", $nfail FAILED")"
 }
 
 chk_gpu() {
-  sec "GPU" "GPU"
+  sec "GPU" "GPU" gpu
   local npci nsmi=0 q line dev cap sta x y p i bus sn cur tl tls tlm cs cm mem em ep thr su name st dk de
   local tb_k="" tb_e="" tw_k="" tw_e="" cmin="" cmax="" mmin="" lim=""
   local -a all_k=() all_e=()
   NGPU=0; GPUNAME=""; : > "$GPF"
   if have lspci; then npci=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^030[02]/' | wc -l)
-  else npci=-1; unk "lspci(pciutils)가 없어 장치 수와 PCIe 링크를 확인하지 못했습니다." "lspci (pciutils) not installed: device count and PCIe link not verified."; fi
+  else npci=-1; unk "lspci(pciutils)가 없어 장치 수와 PCIe 링크를 확인하지 못했습니다. -> 설치: $(inst pciutils)" "lspci (pciutils) not installed: device count and PCIe link not verified. -> install: $(inst pciutils)"; fi
   if [ $SMI = 1 ]; then
     q=$(t nvidia-smi --query-gpu=index,name,vbios_version,temperature.gpu,persistence_mode,ecc.errors.uncorrected.aggregate.total --format=csv,noheader,nounits)
     nsmi=$(grep -c . <<<"$q"); NGPU=$nsmi
@@ -473,7 +517,7 @@ chk_gpu() {
 }
 
 chk_driver() {
-  sec "NVIDIA 드라이버" "NVIDIA driver"
+  sec "NVIDIA 드라이버" "NVIDIA driver" driver
   local core lic run=no v1 pol held np ok_k ok_e n; FLAVOR=-; MODPROV=-
   LOADED=$(cat "$R/sys/module/nvidia/version" 2>/dev/null); ONDISK=$(modinfo -F version nvidia 2>/dev/null)
   lic=$(modinfo -F license nvidia 2>/dev/null)
@@ -580,7 +624,7 @@ chk_driver() {
 }
 
 chk_hgx() {
-  sec "HGX / Fabric Manager" "HGX / Fabric Manager"
+  sec "HGX / Fabric Manager" "HGX / Fabric Manager" fm
   local nsw=0 fab="" fm imex nscq nvlsm nvsdm s bk="" be="" v fmv=""
   have lspci && nsw=$(lspci -n -d 10de: 2>/dev/null | awk '$2 ~ /^0680/' | wc -l)
   [ $SMI = 1 ] && fab=$(awk '/^ +Fabric *$/{f=1;next} f && /State/{sub(/.*: */,""); print; f=0}' <<<"$SMIQ")
@@ -626,6 +670,7 @@ chk_hgx() {
   for v in $imex $nscq $nvsdm; do vchk "${v%%=*}" "$(upv "$v")"; done
   [ -n "${imex// /}" ] && info "nvidia-imex 서비스: $(svc nvidia-imex)" "nvidia-imex service: $(svc nvidia-imex)"
   if { have lspci && [ "$nsw" = 0 ]; } || [[ $GPUNAME =~ B[23]00 ]]; then    # NVLink5 (Blackwell HGX): NVSwitch is reached through the CX7 bridge
+    NVL5=yes
     if [ -n "${nvlsm// /}" ]; then ok "nvlsm 설치됨: $nvlsm" "nvlsm installed: $nvlsm"
     else wrn "Blackwell HGX인데 nvlsm이 설치되어 있지 않습니다." "Blackwell HGX but nvlsm is not installed."; fi
     if lsmodq ib_umad; then
@@ -692,17 +737,21 @@ chk_cuda() {
   elif [ "$need" -gt 0 ] && [ -n "$DRV" ] && [ "${DRV%%.*}" -lt "$need" ]; then
     wrn "CUDA $v 는 드라이버 $need 이상이 필요합니다(현재 $DRV)." "CUDA $v needs driver >= $need (current $DRV)."
   fi
-  kv CUDA_VERSION "$(echo $list)"; sm "$(echo $list)"
+  local nk="" ne=""
+  [ -z "$good" ] && { nk=", PATH 미설정"; ne=", PATH not set"; }
+  [ -n "$stale$typo" ] && { nk="$nk, PATH 설정 오류"; ne="$ne, PATH setting wrong"; }
+  [ -n "$over" ] && { nk="$nk, 드라이버 지원 버전 초과"; ne="$ne, newer than the driver supports"; }
+  kv CUDA_VERSION "$(echo $list)"; sm "$(echo $list)$nk" "$(echo $list)$ne"
 }
 
 chk_nic() {
-  sec "네트워크 카드 (NIC)" "Network cards (NIC)"
-  local p n pci model drv fw psid st cur ip4 x y cnt=0 vpd pn rated ibs
+  sec "네트워크 카드 (NIC)" "Network cards (NIC)" net
+  local p n pci model drv fw psid st cur ip4 x y z cnt=0 vpd pn rated ibs role devp
   : > "$TMPF"
   for p in "$R"/sys/class/net/*; do
     [ -e "$p/device" ] || continue            # physical ports only
     n=${p##*/}; cnt=$((cnt + 1))
-    pci=$(basename "$(readlink -f "$p/device")")
+    devp=$(readlink -f "$p/device"); pci=$(basename "$devp")
     drv="-"; [ -e "$p/device/driver" ] && drv=$(basename "$(readlink -f "$p/device/driver")")
     model=""; pn=""; rated=""
     if have lspci && [[ $pci =~ ^[0-9a-f]{4}: ]]; then
@@ -733,19 +782,21 @@ chk_nic() {
       [ -d "$p/device/infiniband/$x/ports/$((y + 1))" ] || y=0
       ibs=$(cut -d' ' -f2 "$p/device/infiniband/$x/ports/$((y + 1))/state" 2>/dev/null)
     fi
+    role=ext; is_nvlmgmt "$devp" "${psid:-}" && { role=nvl; model="$model NVLink-mgmt"; }
     st=$(cat "$p/operstate" 2>/dev/null); cur=$(cat "$p/speed" 2>/dev/null)
     { [[ $cur =~ ^[0-9]+$ ]] && [ "$cur" -gt 0 ]; } || cur=0
     ip4=$(ip -4 -o addr show dev "$n" scope global 2>/dev/null | awk '{print $4}' | paste -sd, -)
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$n" "$model" "${psid:--}" "${fw:--}" "$drv" "${st:-?}" "$cur" "$ip4" "${pn:--}" "${rated:-0}" "${ibs:--}" >> "$TMPF"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$n" "$model" "${psid:--}" "${fw:--}" "$drv" "${st:-?}" "$cur" "$ip4" "${pn:--}" "${rated:-0}" "${ibs:--}" "$role" >> "$TMPF"
   done
   if [ $cnt = 0 ]; then na; info "물리 네트워크 포트를 찾지 못했습니다." "No physical network port found."; sm "없음" "none"; return; fi
   info "포트별 (이름 / 모델 / 펌웨어 / OS 링크 / RDMA 포트 / 속도 현재/정격 / IP):" "Per port (name / model / firmware / OS link / RDMA port / speed now/rated / IP):"
   sort -V "$TMPF" | awk -F'|' 'function g(s) {return s + 0 == 0 ? "-" : (s >= 1000 && s % 1000 == 0 ? s / 1000 "G" : s "M")}
-    {sp = g($7); if ($10 + 0 > 0) sp = sp "/" g($10); printf "%-16s %-30s fw %-24s %-5s %-7s %-10s %s\n", $1, substr($2,1,30), $4, $6, $11, sp, $8}' | raw
+    {sp = g($7); if ($10 + 0 > 0) sp = sp "/" g($10); fw = $4; sub(/ \([A-Za-z0-9_]+\)$/, "", fw)
+     printf "%-16s %-32s fw %-25s %-7s %-7s %-9s %s\n", $1, substr($2,1,32), fw, $6, $11, sp, $8}' | raw
   info "모델별 요약 (모델 [파트 넘버] / 포트 수 / 펌웨어):" "By model (model [part number] / ports / firmware):"
   awk -F'|' '{k = $2 ($3 != "-" ? " (PSID " $3 ")" : "") ($9 != "-" ? " [" $9 "]" : ""); c[k]++
               if (index("," f[k] ",", "," $4 ",") == 0) f[k] = f[k] (f[k] == "" ? "" : ",") $4}
-       END {for (k in c) printf "%-58s x%-3d fw %s\n", k, c[k], f[k]}' "$TMPF" | sort | raw
+       END {for (k in c) printf "%-72s x%-3d fw %s\n", k, c[k], f[k]}' "$TMPF" | sort | raw
   x=$(awk -F'|' '$4 != "-" {k = $2 ($3 != "-" ? " (PSID " $3 ")" : "") ($9 != "-" ? " [" $9 "]" : ""); if (!((k, $4) in s)) {s[k, $4] = 1; n[k]++}}
        END {for (k in n) if (n[k] > 1) printf "%s; ", k}' "$TMPF")
   if [ -n "$x" ]; then wrn "같은 모델인데 펌웨어 버전이 서로 다릅니다: ${x%; }" "Same model but different firmware versions: ${x%; }"
@@ -757,16 +808,24 @@ chk_nic() {
        $6 == "up" && $7 + 0 > 0 && $10 + 0 > 0 && $10 + 0 < 25000 && $7 + 0 < $10 + 0 {printf "%s %s/%s  ", $1, g($7), g($10)}' "$TMPF")
   [ -n "$x" ] && wrn "정격보다 낮은 속도로 연결된 고속 포트(현재/정격): ${x}-> 케이블, 스위치 포트 설정 확인" "Fast ports linked below their rated speed (now/rated): ${x}-> check cable and switch port settings"
   [ -n "$y" ] && info "정격보다 낮은 속도로 연결된 포트(현재/정격): ${y}(1G 스위치에 연결한 것이면 정상)" "Ports linked below their rated speed (now/rated): ${y}(normal when connected to a 1G switch)"
-  x=$(awk -F'|' '$6 != "up" && $11 == "ACTIVE" {printf "%s ", $1}' "$TMPF")
+  # NVLink management ports (inside the HGX baseboard, used by Fabric Manager) are reported apart from the cabled ports
+  x=$(awk -F'|' '$12 == "nvl" {printf "%s ", $1}' "$TMPF")
+  if [ -n "$x" ]; then
+    y=$(awk -F'|' '$12 == "nvl" && $11 != "ACTIVE" {printf "%s(%s) ", $1, $11}' "$TMPF")
+    if [ -n "$y" ]; then wrn "NVLink 관리 포트 중 ACTIVE가 아닌 포트가 있습니다: $y(HGX 보드 내부 포트, Fabric Manager가 사용)" "Some NVLink management ports are not ACTIVE: $y(ports inside the HGX baseboard, used by Fabric Manager)"
+    else info "NVLink 관리 포트 전부 ACTIVE: $x(HGX 보드 내부 포트, Fabric Manager가 사용. 케이블 연결 대상 아님, OS 링크 down은 정상)" "All NVLink management ports ACTIVE: $x(ports inside the HGX baseboard, used by Fabric Manager; not cabled, OS link down is normal)"; fi
+  fi
+  x=$(awk -F'|' '$12 == "ext" && $6 != "up" && $11 == "ACTIVE" {printf "%s ", $1}' "$TMPF")
   [ -n "$x" ] && info "OS 링크는 down인데 RDMA(IB) 포트는 ACTIVE: $x-> 케이블은 연결됨, OS에서 인터페이스를 올리지 않은 상태(IPoIB를 안 쓰면 정상)" "OS link down but RDMA (IB) port ACTIVE: $x-> cable is connected, the interface is just not brought up in the OS (normal when IPoIB is unused)"
-  x=$(cut -d'|' -f2 "$TMPF" | sort -u | grep -c .); y=$(awk -F'|' '$11 != "-"' "$TMPF" | grep -c .)
-  sm "포트 ${cnt}개, 모델 ${x}종, OS 링크 up $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .)개$([ "$y" -gt 0 ] && echo ", RDMA 포트 ACTIVE $(awk -F'|' '$11 == "ACTIVE"' "$TMPF" | grep -c .)/$y")" "$cnt ports, $x models, OS link up: $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .)$([ "$y" -gt 0 ] && echo ", RDMA ports ACTIVE: $(awk -F'|' '$11 == "ACTIVE"' "$TMPF" | grep -c .)/$y")"
+  x=$(cut -d'|' -f2 "$TMPF" | sed 's/ NVLink-mgmt$//' | sort -u | grep -c .)
+  y=$(awk -F'|' '$12 == "ext" && $11 != "-"' "$TMPF" | grep -c .); z=$(awk -F'|' '$12 == "nvl"' "$TMPF" | grep -c .)
+  sm "포트 ${cnt}개, 모델 ${x}종, OS 링크 up $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .)개$([ "$y" -gt 0 ] && echo ", 외부 RDMA 포트 ACTIVE $(awk -F'|' '$12 == "ext" && $11 == "ACTIVE"' "$TMPF" | grep -c .)/$y")$([ "$z" -gt 0 ] && echo ", NVLink 관리 포트 ACTIVE $(awk -F'|' '$12 == "nvl" && $11 == "ACTIVE"' "$TMPF" | grep -c .)/$z")" "$cnt ports, $x models, OS link up: $(awk -F'|' '$6 == "up"' "$TMPF" | grep -c .)$([ "$y" -gt 0 ] && echo ", external RDMA ports ACTIVE: $(awk -F'|' '$12 == "ext" && $11 == "ACTIVE"' "$TMPF" | grep -c .)/$y")$([ "$z" -gt 0 ] && echo ", NVLink mgmt ports ACTIVE: $(awk -F'|' '$12 == "nvl" && $11 == "ACTIVE"' "$TMPF" | grep -c .)/$z")"
   kv NIC_PORTS "$cnt"
 }
 
 chk_ofed() {
-  sec "Mellanox / OFED" "Mellanox / OFED"
-  local n=0 ofed doca path d p st ib=0 act tot x
+  sec "Mellanox / OFED" "Mellanox / OFED" net
+  local n=0 ofed doca path d p st ib=0 act tot x mt ma
   have lspci && n=$(lspci -n -d 15b3: 2>/dev/null | awk '$2 ~ /^02/' | wc -l)
   if [ "$n" = 0 ] && [ ! -d "$R/sys/class/infiniband" ]; then
     na; info "Mellanox 장치 없음 -> 점검 대상 아님" "No Mellanox device -> nothing to check"; kv OFED_VERSION none; sm "장치 없음" "no device"; return
@@ -791,16 +850,19 @@ chk_ofed() {
       [ -d "$p" ] || continue
       st=$(cut -d' ' -f2 "$p/state" 2>/dev/null); x=$(cat "$p/link_layer" 2>/dev/null)
       [ "$x" = InfiniBand ] && ib=1
-      echo "$(basename "$d")/$(basename "$p") $(cat "$d/hca_type" 2>/dev/null) $(cat "$d/board_id" 2>/dev/null) fw=$(cat "$d/fw_ver" 2>/dev/null) $x ${st:-?} $([ "$st" = ACTIVE ] && tr -d ' ' < "$p/rate")"
+      echo "$(basename "$d")/$(basename "$p") $(cat "$d/hca_type" 2>/dev/null) $(cat "$d/board_id" 2>/dev/null) fw=$(cat "$d/fw_ver" 2>/dev/null) $x ${st:-?} $([ "$st" = ACTIVE ] && tr -d ' ' < "$p/rate") $(is_nvlmgmt "$(readlink -f "$d/device")" "$(cat "$d/board_id" 2>/dev/null)" && echo "[NVLink-mgmt]")"
     done
   done | sort -V > "$TMPF"
   if [ -s "$TMPF" ]; then
     raw < "$TMPF"
-    tot=$(wc -l < "$TMPF"); act=$(grep -c ' ACTIVE' "$TMPF")
-    if [ "$act" = 0 ]; then wrn "전 포트 DOWN (${tot}개). 케이블/스위치 연결을 확인하세요." "All $tot ports DOWN. Check cables/switch."
-    elif [ "$act" = "$tot" ]; then ok "포트 ${tot}개 전부 ACTIVE" "All $tot ports ACTIVE"
-    else ok "포트 ACTIVE ${act}개 / DOWN $((tot-act))개 (DOWN은 미연결 포트면 정상)" "Ports: $act ACTIVE / $((tot-act)) DOWN (DOWN is normal for unused ports)"; fi
-    sm "${ofed:-inbox}, ACTIVE $act/$tot"
+    tot=$(grep -vc 'NVLink-mgmt' "$TMPF"); act=$(grep -v 'NVLink-mgmt' "$TMPF" | grep -c ' ACTIVE')
+    mt=$(grep -c 'NVLink-mgmt' "$TMPF"); ma=$(grep 'NVLink-mgmt' "$TMPF" | grep -c ' ACTIVE')
+    if [ "$tot" = 0 ]; then :
+    elif [ "$act" = 0 ]; then wrn "외부(케이블) 포트가 전부 DOWN입니다 (${tot}개). 케이블/스위치 연결을 확인하세요." "All $tot external (cabled) ports are DOWN. Check cables/switch."
+    elif [ "$act" = "$tot" ]; then ok "외부(케이블) 포트 ${tot}개 전부 ACTIVE" "All $tot external (cabled) ports ACTIVE"
+    else ok "외부(케이블) 포트 ACTIVE ${act}개 / DOWN $((tot-act))개 (DOWN은 미연결 포트면 정상)" "External (cabled) ports: $act ACTIVE / $((tot-act)) DOWN (DOWN is normal for unused ports)"; fi
+    [ "$mt" -gt 0 ] && info "NVLink 관리 포트(HGX 보드 내부, 케이블 연결 대상 아님) ACTIVE ${ma}/${mt}" "NVLink management ports (inside the HGX baseboard, not cabled) ACTIVE: $ma/$mt"
+    sm "${ofed:-inbox}, 외부 포트 ACTIVE $act/$tot$([ "$mt" -gt 0 ] && echo ", NVLink 관리 포트 $ma/$mt")" "${ofed:-inbox}, external ports ACTIVE $act/$tot$([ "$mt" -gt 0 ] && echo ", NVLink mgmt ports $ma/$mt")"
   elif [ "$n" -gt 0 ]; then
     lsmodq mlx5_ib || bad "RDMA 장치가 보이지 않습니다(mlx5_ib 미로드: linux-modules-extra 또는 OFED 확인)." "No RDMA device (mlx5_ib not loaded: check linux-modules-extra or OFED)."
     sm "${ofed:-inbox}"
@@ -852,7 +914,7 @@ chk_gds() {
 }
 
 chk_autoupd() {
-  sec "자동 업데이트 / 커널 고정" "Auto update / kernel pinning"
+  sec "자동 업데이트 / 커널 고정" "Auto update / kernel pinning" kernel
   local un up dl f newest s on="" st_k st_e
   if [ "$FAM" = deb ]; then
     ap() { apt-config dump 2>/dev/null | sed -n "s/^APT::Periodic::$1 \"\(.*\)\";/\1/p" | tail -1; }
@@ -896,13 +958,14 @@ chk_autoupd() {
 }
 
 chk_errors() {
-  sec "오류 이력 (최근 30일)" "Error history (last 30 days)"
+  sec "오류 이력 (최근 30일)" "Error history (last 30 days)" errors
   local log="" x crit s="" dev src="" first="" days cov_k="" cov_e=""
   if have journalctl; then      # "_TRANSPORT=kernel" covers earlier boots too ("-k" would show the current boot only)
     log=$(TMO=60 t journalctl _TRANSPORT=kernel --since "30 days ago" --no-pager -o short-iso | grep -v '^-- ')
     [ -n "$log" ] && { src=journal; first=$(TMO=30 t journalctl _TRANSPORT=kernel --no-pager -o short-iso | grep -m1 -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}'); }
   fi
   [ -n "$log" ] || { log=$(t dmesg -T); src=dmesg; }
+  KLOG=$log
   [ -n "$log" ] || { unk "커널 로그가 비어 있거나 읽지 못했습니다(root 필요)." "Kernel log empty or unreadable (root needed)."; sm "로그 확인 못 함" "log not verified"; return; }
   if [ "$src" = journal ] && [ -n "$first" ]; then
     days=$(( ( $(date +%s) - $(date -d "$first" +%s 2>/dev/null || date +%s) ) / 86400 )); [ "$days" -lt 1 ] && days=1
@@ -943,9 +1006,10 @@ chk_errors() {
 }
 
 chk_bmclog() {
-  sec "BMC 이벤트 / 센서" "BMC events / sensors"
+  sec "BMC 이벤트 / 센서" "BMC events / sensors" bmc
   local si pct sel n ab cut recent old ent sdr res="" nr=0
-  if ! have ipmitool || [ $ROOT = 0 ]; then unk "ipmitool이 없거나 root가 아니어서 BMC 이벤트와 센서를 확인하지 못했습니다." "ipmitool missing or not root: BMC events and sensors not verified."; sm "확인 못 함" "not verified"; return; fi
+  if ! have ipmitool; then unk "ipmitool이 없어 BMC 이벤트와 센서를 확인하지 못했습니다. -> 설치: $(inst ipmitool)" "ipmitool not installed: BMC events and sensors not verified. -> install: $(inst ipmitool)"; sm "확인 못 함" "not verified"; return; fi
+  if [ $ROOT = 0 ]; then unk "root가 아니어서 BMC 이벤트와 센서를 확인하지 못했습니다." "Not root: BMC events and sensors not verified."; sm "확인 못 함" "not verified"; return; fi
   si=$(t ipmitool sel info) || { unk "SEL을 읽지 못했습니다(BMC 접근 불가)." "Cannot read the SEL (BMC not reachable)."; sm "확인 못 함" "not verified"; return; }
   pct=$(awk -F': ' '/Percent Used/{print $2+0}' <<<"$si"); ent=$(awk -F': ' '/^Entries/{print $2}' <<<"$si")
   [ "${pct:-0}" -ge 90 ] && wrn "SEL이 거의 가득 찼습니다(${pct}%)." "SEL is almost full (${pct}%)."
@@ -964,7 +1028,8 @@ chk_bmclog() {
   fi
   n=$(grep -c . <<<"$recent")
   if [ "$n" -gt 0 ]; then
-    wrn "최근 30일 SEL 주요 이벤트 ${n}건:" "SEL critical events in the last 30 days: $n"
+    ent=$(tail -1 <<<"$recent" | awk -F'|' '{d = $2; gsub(/ /, "", d); a = $4; b = $5; gsub(/^ +| +$/, "", a); gsub(/^ +| +$/, "", b); sub(/ *\(\)$/, "", b); print d " " a " / " b}')
+    wrn "최근 30일 SEL 주요 이벤트 ${n}건 (마지막: $ent)" "SEL critical events in the last 30 days: $n (latest: $ent)"
     tail -5 <<<"$recent" | cut -c1-150 | raw
   else ok "최근 30일 SEL 주요 이벤트 없음 (전체 ${ent}건 중 과거 주요 이벤트 ${old}건)" "No critical SEL events in the last 30 days ($ent entries total, $old older critical events)"; fi
   [ "$nr" -gt 0 ] && info "최근 30일 임계치 이벤트 ${nr}건은 해당 센서가 지금 정상이라 해소된 이력으로 봅니다." "$nr threshold event(s) in the last 30 days are treated as resolved history: their sensors read ok now."
@@ -974,11 +1039,11 @@ chk_bmclog() {
 }
 
 chk_raid() {
-  sec "RAID 구성" "RAID"
-  local d n lvl mv st deg sa sz mem typ_k typ_e c nsw=0 nvroc=0 nhw=0 x cli vd hwst=""
+  sec "RAID 구성" "RAID" raid
+  local d n lvl mv st deg sa sz mem typ_k typ_e c nsw=0 nvroc=0 nhw=0 x y cli vd hwst="" rd m nm ms faulty sc pct line ctl es path sn
   declare -A CT=()
-  # 1) md 장치: mdadm S/W RAID 인지 VROC(Intel IMSM) 인지 메타데이터로 구분
-  for d in "$R"/sys/block/md*; do            # 컨테이너 먼저
+  # 1) md devices: mdadm S/W RAID or VROC (Intel IMSM), told apart by the metadata
+  for d in "$R"/sys/block/md*; do            # containers first
     [ -d "$d/md" ] || continue
     [ "$(cat "$d/md/level" 2>/dev/null)" = container ] && { mv=$(cat "$d/md/metadata_version" 2>/dev/null); CT[$(basename "$d")]=${mv#external:}; }
   done
@@ -986,9 +1051,17 @@ chk_raid() {
     [ -d "$d/md" ] || continue
     n=$(basename "$d"); lvl=$(cat "$d/md/level" 2>/dev/null); [ "$lvl" = container ] && continue
     mv=$(cat "$d/md/metadata_version" 2>/dev/null); st=$(cat "$d/md/array_state" 2>/dev/null)
-    deg=$(cat "$d/md/degraded" 2>/dev/null); sa=$(cat "$d/md/sync_action" 2>/dev/null)
+    deg=$(cat "$d/md/degraded" 2>/dev/null); sa=$(cat "$d/md/sync_action" 2>/dev/null); rd=$(cat "$d/md/raid_disks" 2>/dev/null)
     sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) / 2097152 ))G
-    mem=$(ls "$d/slaves" 2>/dev/null | tr '\n' ' ')
+    mem=""; faulty=""
+    for m in "$d"/md/dev-*; do                # each member with its state (in_sync, faulty, spare ...)
+      [ -d "$m" ] || continue
+      nm=${m##*/dev-}; ms=$(cat "$m/state" 2>/dev/null); mem="$mem$nm(${ms:-?}) "
+      [[ $ms == *faulty* ]] && faulty="$faulty$nm "
+    done
+    [ -n "$mem" ] || mem=$(ls "$d/slaves" 2>/dev/null | tr '\n' ' ')
+    pct=""; sc=$(cat "$d/md/sync_completed" 2>/dev/null)
+    [[ $sc =~ ^([0-9]+)\ /\ ([0-9]+) ]] && [ "${BASH_REMATCH[2]}" -gt 0 ] && pct="$(( BASH_REMATCH[1] * 100 / BASH_REMATCH[2] ))%"
     if [[ $mv == external:/* ]]; then
       c=${mv#external:/}; c=${c%%/*}
       case ${CT[$c]:-} in
@@ -997,12 +1070,16 @@ chk_raid() {
         *)    typ_k="펌웨어 RAID(외부 메타데이터)"; typ_e="firmware RAID (external metadata)"; nvroc=$((nvroc+1)) ;;
       esac
     else typ_k="S/W RAID (mdadm, 메타데이터 ${mv:-?})"; typ_e="S/W RAID (mdadm, metadata ${mv:-?})"; nsw=$((nsw+1)); fi
-    x="/dev/$n  $lvl  $sz  상태 $st  멤버: $mem"
-    if [ "${deg:-0}" -gt 0 ]; then bad "$typ_k: $x-> 디스크 ${deg}개 빠짐(degraded)" "$typ_e: /dev/$n  $lvl  $sz  state $st  members: $mem-> DEGRADED ($deg disk(s) missing)"
-    elif [[ $sa == resync || $sa == recover || $sa == reshape ]]; then wrn "$typ_k: $x-> 동기화 중($sa)" "$typ_e: /dev/$n  $lvl  $sz  state $st  members: $mem-> syncing ($sa)"
-    else ok "$typ_k: $x" "$typ_e: /dev/$n  $lvl  $sz  state $st  members: $mem"; fi
+    x="/dev/$n  $lvl  $sz  상태 $st  디스크 $(( ${rd:-0} - ${deg:-0} ))/${rd:-?}  멤버: $mem"
+    y="/dev/$n  $lvl  $sz  state $st  disks $(( ${rd:-0} - ${deg:-0} ))/${rd:-?}  members: $mem"
+    if [ "${deg:-0}" -gt 0 ]; then
+      bad "$typ_k: $x-> 디스크 ${deg}개 빠짐(degraded)${faulty:+, 불량 표시: $faulty}" "$typ_e: $y-> DEGRADED ($deg disk(s) missing)${faulty:+, marked faulty: $faulty}"
+      for nm in $faulty; do sn=$(dserial "$nm"); rp "RAID /dev/$n 멤버 디스크 /dev/$nm - S/N ${sn:-?} (faulty)" "RAID /dev/$n member disk /dev/$nm - S/N ${sn:-?} (faulty)"; done
+      [ -z "$faulty" ] && rp "RAID /dev/$n - 빠진 디스크 ${deg}개 (OS에서 보이지 않음, 슬롯으로 확인)" "RAID /dev/$n - $deg missing disk(s) (not visible to the OS, identify by slot)"
+    elif [[ $sa == resync || $sa == recover || $sa == reshape ]]; then wrn "$typ_k: $x-> 동기화 중($sa${pct:+ $pct})" "$typ_e: $y-> syncing ($sa${pct:+ $pct})"
+    else ok "$typ_k: $x" "$typ_e: $y"; fi
   done
-  # 2) 컨트롤러 (lspci): VMD = VROC용, RAID 컨트롤러 = H/W RAID, SAS HBA = RAID 아님
+  # 2) controllers (lspci): VMD = for VROC, RAID controller = H/W RAID, SAS HBA = not RAID
   if have lspci; then
     x=$(lspci -nn 2>/dev/null)
     c=$(grep -ci 'Volume Management Device' <<<"$x")
@@ -1020,7 +1097,7 @@ chk_raid() {
     grep -i '\[0108\]' <<<"$x" | grep -i 'Marvell' | cut -d' ' -f2- | cut -c1-110 > "$TMPF"
     [ -s "$TMPF" ] && { nhw=$((nhw+1)); info "Marvell NVMe RAID 컨트롤러 (M.2 부트용 H/W RAID 가능):" "Marvell NVMe RAID controller (possible H/W RAID for M.2 boot):"; raw < "$TMPF"; }
   fi
-  # 3) H/W RAID 가상 디스크와 상태
+  # 3) H/W RAID: virtual drives as the OS sees them, then controller / virtual drive / physical drive state from storcli
   if have lsblk; then
     vd=$(t lsblk -d -n -o NAME,SIZE,VENDOR,MODEL 2>/dev/null | grep -iE 'AVAGO|LSI|BROADCOM|MegaRAID| MR[0-9]|SMC[0-9]|Adaptec|LOGICAL VOLUME|PERC|ASR|Marvell')
     [ -n "$vd" ] && { info "H/W RAID 가상 디스크(OS에 보이는 장치):" "H/W RAID virtual drives (as seen by the OS):"; raw <<<"$vd"; }
@@ -1031,15 +1108,44 @@ chk_raid() {
     cli=$(command -v storcli64 storcli storcli2 perccli64 2>/dev/null | head -1)
     [ -n "$cli" ] || cli=$(ls /opt/MegaRAID/storcli/storcli64 /opt/MegaRAID/storcli2/storcli2 2>/dev/null | head -1)
     if [ -n "$cli" ]; then
+      # controller overview table: Ctl Model Ports PDs DGs DNOpt VDs VNOpt BBU ... Hlth
+      TMO=30 t "$cli" show | awk '$1 ~ /^[0-9]+$/ && NF >= 10 && $4 ~ /^[0-9]+$/ && $7 ~ /^[0-9]+$/ {print $1 "|" $2 "|" $4 "|" $7 "|" $9 "|" $NF}' > "$TMPF"
+      while IFS='|' read -r ctl x y vd c st; do
+        info "컨트롤러 $ctl: $x / 물리 디스크 ${y}개 / 가상 디스크 ${vd}개 / 상태 $st / 캐시 보호(BBU·CacheVault) $c" "Controller $ctl: $x / $y physical drives / $vd virtual drives / health $st / cache protection (BBU/CacheVault) $c"
+        [ "$st" = Opt ] || bad "RAID 컨트롤러 $ctl 상태가 Optimal이 아닙니다($st)." "RAID controller $ctl is not Optimal ($st)."
+        case $c in Opt|Msng|N/A|-|"") ;; *) wrn "RAID 컨트롤러 $ctl 캐시 보호 장치(BBU/CacheVault) 상태: $c" "RAID controller $ctl cache protection (BBU/CacheVault) state: $c" ;; esac
+      done < "$TMPF"
       x=$(TMO=30 t "$cli" /call/vall show | grep -E '^ *[0-9]+/[0-9]+ +RAID')
       if [ -n "$x" ]; then
-        info "storcli 가상 디스크 상태 (VD / RAID 레벨 / State):" "storcli virtual drive state (VD / RAID level / State):"
-        raw <<<"$x"
-        hwst=ok
-        if grep -qvE ' Optl ' <<<"$x"; then hwst=bad; bad "H/W RAID 가상 디스크 중 Optimal이 아닌 것이 있습니다(위 목록의 State 확인)." "Some H/W RAID virtual drives are not Optimal (see State above)."
-        else ok "H/W RAID 가상 디스크 전부 Optimal" "All H/W RAID virtual drives are Optimal"; fi
+        info "가상 디스크 (DG/VD / RAID 레벨 / 상태 ... 크기):" "Virtual drives (DG/VD / RAID level / state ... size):"
+        raw <<<"$x"; hwst=ok
+        y=$(awk '$3 ~ /^(Dgrd|Pdgd|OfLn|Offln)$/ {printf "%s(%s %s) ", $1, $2, $3}' <<<"$x")
+        [ -n "$y" ] && { hwst=bad; bad "H/W RAID 가상 디스크 이상: $y(Dgrd 디스크 빠짐, Pdgd 일부 빠짐, OfLn 오프라인)" "H/W RAID virtual drive problem: $y(Dgrd degraded, Pdgd partially degraded, OfLn offline)"; }
+        y=$(awk '$3 !~ /^(Optl|Dgrd|Pdgd|OfLn|Offln)$/ {printf "%s(%s %s) ", $1, $2, $3}' <<<"$x")
+        [ -n "$y" ] && wrn "H/W RAID 가상 디스크가 Optimal이 아닙니다: $y(Rec 복구 중 등)" "H/W RAID virtual drives not Optimal: $y(e.g. Rec = recovering)"
+        [ "$hwst" = ok ] && [ -z "$y" ] && ok "H/W RAID 가상 디스크 전부 Optimal" "All H/W RAID virtual drives are Optimal"
       else hwst=unk; unk "storcli로 가상 디스크 목록을 읽지 못해 H/W RAID 상태를 확인하지 못했습니다." "storcli returned no virtual drive list: H/W RAID state not verified."; fi
-    else hwst=unk; unk "H/W RAID 컨트롤러는 있는데 storcli가 없어 RAID 상태(Optimal/Degraded)를 확인하지 못했습니다." "A H/W RAID controller is present but storcli is not installed: RAID state (Optimal/Degraded) not verified."; fi
+      # physical drives: "EID:Slt DID State ..." rows, prefixed here with the controller number
+      TMO=30 t "$cli" /call/eall/sall show | awk '/^Controller *= *[0-9]+/ {c = $NF} $1 ~ /^[0-9]*:[0-9]+$/ && $2 ~ /^[0-9]+$/ {s = ($3 ~ /^(Conf|UConf)$/) ? $4 : $3; sub(/^ +/, ""); print c "|" $1 "|" s "|" $0}' > "$TMPF"
+      if [ -s "$TMPF" ]; then
+        info "물리 디스크 (슬롯 EID:Slt / DID / 상태 ... 모델):" "Physical drives (slot EID:Slt / DID / state ... model):"
+        cut -d'|' -f4- "$TMPF" | raw
+        x=""; y=""
+        while IFS='|' read -r ctl es st line; do
+          case $st in
+            Offln|UBad|Failed|Msng|Offline|Bad|Missing)
+              x="$x$es($st) "
+              if [ -n "${es%%:*}" ]; then path="/c$ctl/e${es%%:*}/s${es##*:}"; else path="/c$ctl/s${es##*:}"; fi
+              sn=$(TMO=20 t "$cli" "$path" show all | awk -F'= *' '/^SN *=/ {gsub(/ +$/, "", $2); print $2; exit}')
+              rp "RAID 물리 디스크 컨트롤러 $ctl 슬롯 $es - S/N ${sn:-?} (상태 $st)" "RAID physical drive controller $ctl slot $es - S/N ${sn:-?} (state $st)" ;;
+            Rbld|Rebuild|Cpybck) y="$y$es($st) " ;;
+          esac
+        done < "$TMPF"
+        [ -n "$x" ] && { hwst=bad; bad "H/W RAID 물리 디스크 이상: $x" "H/W RAID physical drive problem: $x"; }
+        [ -n "$y" ] && wrn "H/W RAID 물리 디스크 리빌드/복사 중: $y" "H/W RAID physical drives rebuilding/copying: $y"
+        [ -z "$x$y" ] && ok "H/W RAID 물리 디스크 $(grep -c . "$TMPF")개 이상 없음" "No problem on the $(grep -c . "$TMPF") H/W RAID physical drives"
+      fi
+    else hwst=unk; unk "H/W RAID 컨트롤러는 있는데 storcli가 없어 RAID 상태(Optimal/Degraded)를 확인하지 못했습니다. -> StorCLI는 Broadcom 지원 사이트에서 받습니다(인터넷이 되는 곳에서 미리 받아 설치)." "A H/W RAID controller is present but storcli is not installed: RAID state (Optimal/Degraded) not verified. -> get StorCLI from the Broadcom support site (download it where Internet is available, then install)."; fi
   fi
   # 4) ZFS
   if have zpool; then
@@ -1053,13 +1159,14 @@ chk_raid() {
     na; ok "RAID 구성 없음 (S/W RAID, VROC, H/W RAID 컨트롤러 모두 없음)" "No RAID (no S/W RAID, VROC or H/W RAID controller)"
     sm "없음" "none"; kv RAID none
   else
-    sm "S/W RAID ${nsw}개, VROC ${nvroc}개, H/W RAID 컨트롤러 ${nhw}개$([ "$hwst" = unk ] && echo " (H/W RAID 상태 미검증)")" "S/W RAID: $nsw, VROC: $nvroc, H/W RAID controllers: $nhw$([ "$hwst" = unk ] && echo " (H/W RAID state not verified)")"
+    case $hwst in unk) x=" (H/W RAID 상태 미검증)"; y=" (H/W RAID state not verified)" ;; ok) x=" (H/W RAID Optimal)"; y=" (H/W RAID Optimal)" ;; bad) x=" (H/W RAID 이상)"; y=" (H/W RAID problem)" ;; *) x=""; y="" ;; esac
+    sm "S/W RAID ${nsw}개, VROC ${nvroc}개, H/W RAID 컨트롤러 ${nhw}개$x" "S/W RAID: $nsw, VROC: $nvroc, H/W RAID controllers: $nhw$y"
     kv RAID "sw=$nsw vroc=$nvroc hw_controllers=$nhw"
   fi
 }
 
 chk_disk() {
-  sec "디스크 / 마운트" "Disks / mounts"
+  sec "디스크 / 마운트" "Disks / mounts" disk
   local avail usep mp u flagged=0 s="" lb d sz model st parts f nun=0 ndisk=0 dk de
   # 1) 마운트 현황
   t df -hPT -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs > "$TMPF"
@@ -1115,7 +1222,7 @@ chk_disk() {
 }
 
 chk_boot() {
-  sec "부팅 / 모듈 설정" "Boot / module settings"
+  sec "부팅 / 모듈 설정" "Boot / module settings" boot
   local sb s
   if lsmodq nouveau; then bad "nouveau 모듈이 로드되어 있습니다." "nouveau module is loaded."
   elif grep -rqs 'blacklist *nouveau' /etc/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d; then ok "nouveau 차단 설정 있음" "nouveau is blacklisted"
@@ -1153,6 +1260,81 @@ chk_stack() {
   return 0
 }
 
+# ---- log files for failed checks: written into a folder next to the report; nothing on the server is changed ----
+cf()    { local f=$LOGD/$1; shift; have "$1" || return 0; { echo "### \$ $*"; timeout "${CTMO:-30}" "$@" 2>&1; echo; } >> "$f"; }
+cfs()   { local f=$LOGD/$1; shift; { echo "### \$ $*"; timeout "${CTMO:-30}" bash -c "$*" 2>&1; echo; } >> "$f"; }
+kgrep() { local f=$LOGD/$1; { echo "### kernel log lines matching: $2"; grep -iE "$2" <<<"$KLOG" | tail -n "${3:-500}"; echo; } >> "$f"; }
+bugreport() { # nvidia-bug-report.sh takes a minute or two and is large: once per run, only for GPU / Xid problems
+  [ "$BUGDONE" = 1 ] && return 0; BUGDONE=1
+  have nvidia-bug-report.sh && [ $ROOT = 1 ] || return 0
+  ( cd "$LOGD" && timeout 180 nvidia-bug-report.sh --output-file "$PWD/gpu_nvidia-bug-report.log" >/dev/null 2>&1 ); return 0; }
+col_sys()    { cf memory_dmidecode.txt dmidecode -t 17
+               cfs memory_edac.txt 'grep -H . /sys/devices/system/edac/mc/mc*/ce_count /sys/devices/system/edac/mc/mc*/ue_count /sys/devices/system/edac/mc/mc*/dimm*/dimm_label /sys/devices/system/edac/mc/mc*/dimm*/dimm_ce_count /sys/devices/system/edac/mc/mc*/dimm*/dimm_ue_count 2>/dev/null'
+               cf memory_edac.txt ras-mc-ctl --errors; kgrep memory_kernel.txt 'EDAC|mce:|Machine check|Hardware Error'; }
+col_psu()    { cf psu_dmidecode.txt dmidecode -t 39; cf psu_bmc_sensors.txt ipmitool sdr type "Power Supply"; CTMO=90 cf psu_fru.txt ipmitool fru print
+               have ipmitool && CTMO=120 cfs psu_sel.txt "ipmitool sel elist | grep -i 'power supply'"; }
+col_gpu()    { cf gpu_nvidia-smi.txt nvidia-smi; CTMO=60 cf gpu_nvidia-smi-q.txt nvidia-smi -q
+               cf gpu_remapped-rows.txt nvidia-smi --query-remapped-rows=gpu_bus_id,gpu_serial,remapped_rows.correctable,remapped_rows.uncorrectable,remapped_rows.pending,remapped_rows.failure --format=csv
+               cf gpu_lspci.txt lspci -vv -d 10de:; kgrep gpu_kernel.txt 'NVRM|nvidia'; bugreport; }
+col_driver() { cf driver_dkms.txt dkms status; cfs driver_packages.txt "grep -iE 'nvidia|cuda' '$PKF'"; cf driver_modinfo.txt modinfo nvidia
+               cfs driver_dkms_make_log.txt 'for f in /var/lib/dkms/nvidia*/*/build/make.log; do [ -f "$f" ] && { echo "== $f"; tail -n 150 "$f"; }; done'
+               kgrep driver_kernel.txt 'NVRM|nvidia|nouveau|module verification|Lockdown'; }
+col_fm()     { cf fm_service.txt systemctl status nvidia-fabricmanager --no-pager -l
+               have journalctl && cfs fm_journal.txt 'journalctl -u nvidia-fabricmanager -b --no-pager | tail -n 400'
+               cfs fm_log.txt 'tail -n 500 /var/log/fabricmanager.log'
+               cf fm_nvlink.txt nvidia-smi nvlink -s; cfs fm_modules.txt "grep -E '^(ib_umad|mlx5_ib|mlx5_core|nvidia) ' /proc/modules"
+               { echo "### Fabric state per GPU (from nvidia-smi -q)"; awk '/^GPU [0-9A-Fa-f]+:/ {g = $2} /^ +Fabric *$/ {f = 1; next} f && /State|Status/ {print g, $0} f && /Status/ {f = 0}' <<<"$SMIQ"; } >> "$LOGD/fm_fabric_state.txt"
+               kgrep fm_kernel.txt 'SXid|nvswitch|NVLink|ib_umad'; }
+col_net()    { cf net_links.txt ip -br link; cf net_addr.txt ip -br addr; cf net_ibstat.txt ibstat; cf net_ibv_devinfo.txt ibv_devinfo; cf net_ofed.txt ofed_info -s
+               kgrep net_kernel.txt 'mlx5|i40e|ice |bnxt|NIC Link|link is (up|down)' 300; }
+col_kernel() { if [ "$FAM" = rpm ]; then cfs kernel_packages.txt "rpm -qa 'kernel*' | sort"
+               else cfs kernel_packages.txt "dpkg -l 'linux-image*' 'linux-headers*' 'linux-modules*' 2>/dev/null | grep -E '^(ii|hi)'"; cf kernel_hold.txt apt-mark showhold
+                    cfs kernel_apt_history.txt 'tail -n 200 /var/log/apt/history.log'; fi
+               cf kernel_dkms.txt dkms status; cfs kernel_boot.txt 'ls -l /boot'; }
+col_errors() { kgrep errors_xid.txt 'NVRM: Xid|SXid|fallen off the bus' 1000; kgrep errors_aer.txt 'AER:|PCIe Bus Error' 500
+               kgrep errors_mce.txt 'Hardware Error|Machine check|mce:' 500; bugreport; }
+col_bmc()    { CTMO=120 cf bmc_sel.txt ipmitool sel elist; CTMO=90 cf bmc_sdr.txt ipmitool sdr elist; CTMO=120 cf bmc_sensors.txt ipmitool sensor; cf bmc_info.txt ipmitool mc info; }
+col_raid()   { local m cli
+               cfs raid_mdstat.txt 'cat /proc/mdstat'
+               for m in /dev/md[0-9]*; do [ -b "$m" ] && cf raid_mdadm.txt mdadm --detail "$m"; done
+               cf raid_lsblk.txt lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL
+               cli=$(command -v storcli64 storcli storcli2 perccli64 2>/dev/null | head -1)
+               [ -n "$cli" ] || cli=$(ls /opt/MegaRAID/storcli/storcli64 /opt/MegaRAID/storcli2/storcli2 2>/dev/null | head -1)
+               if [ -n "$cli" ]; then
+                 CTMO=60 cf raid_storcli_controller.txt "$cli" /call show all; CTMO=60 cf raid_storcli_vd.txt "$cli" /call/vall show all
+                 CTMO=60 cf raid_storcli_pd.txt "$cli" /call/eall/sall show all; CTMO=60 cf raid_storcli_events.txt "$cli" /call show events type=latest=300
+                 CTMO=60 cf raid_storcli_termlog.txt "$cli" /call show termlog
+               fi
+               cf raid_zpool.txt zpool status; kgrep raid_kernel.txt 'md[0-9]+:|md/raid|megaraid|mpt3sas|I/O error|blk_update_request' 300; }
+col_disk()   { cf disk_df.txt df -hT; cf disk_df_inodes.txt df -hi; cf disk_lsblk.txt lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL
+               CTMO=60 cfs disk_usage_top.txt 'du -xh --max-depth=1 / 2>/dev/null | sort -h | tail -n 15'; }
+col_boot()   { cfs boot_modules.txt "cut -d' ' -f1 /proc/modules | sort"; cfs boot_modprobe.txt 'grep -rH . /etc/modprobe.d 2>/dev/null'
+               cfs boot_cmdline.txt 'cat /proc/cmdline'; cf boot_secureboot.txt mokutil --sb-state; }
+collect_logs() { # FAIL sections get their logs collected; --collect collects everything; -n / --no-collect collects nothing
+  local keys="" i k x all="sys psu gpu driver fm net kernel errors bmc raid disk boot"
+  [ $SAVE = 1 ] && [ "$COLLECT" != never ] || return 0
+  if [ "$COLLECT" = all ]; then keys=$all
+  else
+    for i in "${!CLS[@]}"; do
+      [ "${CLS[i]}" = X ] && [ -n "${CLKEY[i]}" ] && [[ " $keys " != *" ${CLKEY[i]} "* ]] && keys="$keys ${CLKEY[i]}"
+    done
+  fi
+  [ -n "${keys// /}" ] || return 0
+  LOGD=nvcheck-$HOST-$STAMP-logs
+  mkdir -p "$LOGD" 2>/dev/null || { LOGD=""; return 0; }
+  if [ $LK = 1 ]; then echo "로그 수집 중 (${keys# }) ... GPU 관련이면 1~3분 걸릴 수 있습니다." >&2
+  else echo "Collecting logs (${keys# }) ... may take 1-3 minutes for GPU problems." >&2; fi
+  for k in $keys; do "col_$k"; done
+  { echo "nvcheck $TOOLVER${PKGV:+ (hsis-tools $PKGV)} - log files"
+    echo "Host: ${HOSTFULL:-$HOST}   Model: ${MODELSTR:--}   Time: $NOW"
+    if [ "$COLLECT" = all ]; then echo "Collected because: --collect (everything)"; else echo "Collected because these checks FAILED:"; fi
+    for x in "${FE[@]+"${FE[@]}"}"; do echo "  - $x"; done
+    echo "Note: these files contain IP addresses, serial numbers and host names."
+    echo "Files:"; ls -1 "$LOGD" | sed 's/^/  /'
+  } > "$LOGD/00_README.txt"
+  return 0
+}
+
 render() { # render <ko|en> [full|summary|issues]
   local l=$1 mode=${2:-full} x i n=0 nf=${#FK[@]} nw=${#WK[@]} nu=${#UK[@]} c_p=0 c_w=0 c_f=0 c_u=0 c_s=0 res tag auto=0 man nfix=0
   for x in "${CLS[@]+"${CLS[@]}"}"; do
@@ -1172,7 +1354,7 @@ render() { # render <ko|en> [full|summary|issues]
     else res="GOOD -> ready to update"; fi
   fi
   echo "$HR1"
-  echo " NVCHECK v$TOOLVER  -  GPU Server Health & Configuration Check"
+  echo " NVCHECK v$TOOLVER${PKGV:+ (hsis-tools $PKGV)}  -  GPU Server Health & Configuration Check"
   echo "$HR1"
   echo " Hostname   : ${HOSTFULL:-$HOST}"
   echo " Model      : ${MODELSTR:--}"
@@ -1229,6 +1411,11 @@ render() { # render <ko|en> [full|summary|issues]
       echo "$HR2"
       for i in "${!RPK[@]}"; do if [ "$l" = ko ]; then echo "  - ${RPK[i]}"; else echo "  - ${RPE[i]}"; fi; done
     fi
+    if [ -n "$LOGD" ]; then
+      echo; if [ "$l" = ko ]; then echo "[수집한 로그]  폴더 $LOGD/  (묶음 $LOGD.tar.gz)"; else echo "[COLLECTED LOGS]  folder $LOGD/  (archive $LOGD.tar.gz)"; fi
+      echo "$HR2"
+      ls -1 "$LOGD" 2>/dev/null | sed 's/^/  /'
+    fi
   fi
   if [ "$mode" = full ]; then
     echo; echo "$HR1"
@@ -1252,14 +1439,21 @@ base
 chk_system; chk_fw; chk_psu; chk_gpu; chk_driver; chk_hgx; chk_cuda; chk_nic; chk_ofed; chk_gds
 chk_autoupd; chk_errors; chk_bmclog; chk_raid; chk_disk; chk_boot; chk_stack
 endsec
+collect_logs
 UC=0; [ "$COLOR" = auto ] && [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ] && UC=1
 LANGSEL=en; [ $LK = 1 ] && LANGSEL=ko
 if [ $UC = 1 ]; then render "$LANGSEL" "$MODE" | colorize; else render "$LANGSEL" "$MODE"; fi
 if [ $SAVE = 1 ]; then
-  file=nvcheck-$HOST-$(date +%Y%m%d-%H%M).txt
+  file=nvcheck-$HOST-$STAMP.txt
   if [ $FORCE_EN = 1 ]; then render en > "$file"; else render ko > "$file"; fi
   if [ $LK = 1 ]; then printf '\n저장: %s\n' "$PWD/$file"
   elif [ $FORCE_EN = 1 ]; then printf '\nSaved: %s\n' "$PWD/$file"
   else printf '\nSaved: %s  (the file is in Korean for reporting; open it on a PC. Use -e for an English file.)\n' "$PWD/$file"; fi
+fi
+if [ -n "$LOGD" ]; then
+  [ $SAVE = 1 ] && cp "$file" "$LOGD/" 2>/dev/null
+  tar -czf "$LOGD.tar.gz" "$LOGD" 2>/dev/null
+  if [ $LK = 1 ]; then printf '로그: %s/  (묶음: %s.tar.gz)\n      IP, 시리얼, 호스트네임이 들어 있으니 외부로 보낼 때 유의하세요.\n' "$PWD/$LOGD" "$LOGD"
+  else printf 'Logs:  %s/  (archive: %s.tar.gz)\n       They contain IPs, serial numbers and host names.\n' "$PWD/$LOGD" "$LOGD"; fi
 fi
 if [ $LK = 1 ]; then echo "옵션 안내: $PROG -h"; else echo "Options/help: $PROG -h"; fi
